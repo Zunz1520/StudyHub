@@ -1,0 +1,6 @@
+{
+  "name": "AI Study Hub",
+  "description": "Nền tảng học tập thông minh tích hợp đồng hồ Pomodoro, quản lý học tập và phòng tự học cộng tác.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
