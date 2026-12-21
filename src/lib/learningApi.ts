@@ -38,7 +38,7 @@ export interface LessonAiTutorResponse {
   relatedTopics?: string[];
   lessonContext: {
     subjectId: string;
-    grade: number;
+    grade: number | null;
     curriculumId: string | null;
     chapterId: string | null;
     lessonId: string;
@@ -286,7 +286,7 @@ export const learningApi = {
 
   askLessonTutor: async (payload: {
     subjectId: string;
-    grade: number;
+    grade?: number | null;
     curriculumId: string | null;
     chapterId: string | null;
     lessonId: string;
@@ -302,7 +302,7 @@ export const learningApi = {
       const hybrid = await callHybridAiEngine({
         prompt: payload.message,
         subject: payload.subjectId,
-        grade: payload.grade,
+        grade: payload.grade ?? undefined,
         mode: payload.learningMode,
         sourceMode: payload.sourceMode,
         lessonId: payload.lessonId,
@@ -315,7 +315,12 @@ export const learningApi = {
         hint: payload.learningMode === "hint" ? hybrid.answer : undefined,
         guidingQuestion: hybrid.suggestedQuestion,
         evidenceStatus: hybrid.evidenceStatus,
-        answerType: hybrid.aiEngineMode === "live_gemini" ? "mixed" : "source_based",
+        answerType:
+          hybrid.evidenceStatus === "no_sources"
+            ? "supplementary"
+            : hybrid.aiEngineMode === "live_gemini"
+              ? "mixed"
+              : "source_based",
         aiEngineMode: hybrid.aiEngineMode,
         sourceAttribution: hybrid.sourceAttribution,
         resolvedSources: hybrid.citations,
@@ -323,7 +328,7 @@ export const learningApi = {
         relatedTopics: hybrid.relatedTopics,
         lessonContext: {
           subjectId: payload.subjectId,
-          grade: payload.grade,
+          grade: payload.grade ?? null,
           curriculumId: payload.curriculumId,
           chapterId: payload.chapterId,
           lessonId: payload.lessonId,

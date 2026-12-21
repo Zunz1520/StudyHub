@@ -48,6 +48,7 @@ import {
   createAdminQuestion,
   deleteAdminExternalLink,
   deleteAdminKnowledgeNodeSafely,
+  enqueueAdminDocumentIngestion,
   editAdminDocumentExtraction,
   getAdminCurriculumNodes,
   getAdminCurriculumOverview,
@@ -490,10 +491,31 @@ export async function retryAdminDocumentIngestionController(
   res: Response
 ): Promise<void> {
   try {
-    const { actor, dbClient } = assertAuth(req);
+    const { actor, dbClient, userClient } = assertAuth(req);
     const id = assertUuid(req.params.id, "Document ID");
-    const result = await retryAdminDocumentIngestion(dbClient, actor, id);
-    res.status(200).json({ success: true, data: result });
+    const result = await retryAdminDocumentIngestion(userClient, dbClient, actor, id);
+    res.status(202).json({ success: true, data: result });
+  } catch (err) {
+    sendAdminError(res, err);
+  }
+}
+
+export async function enqueueAdminDocumentIngestionController(
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> {
+  try {
+    const { actor, dbClient, userClient } = assertAuth(req);
+    const id = assertUuid(req.params.id, "Document ID");
+    const idempotencyKey = req.get("Idempotency-Key");
+    const result = await enqueueAdminDocumentIngestion(
+      userClient,
+      dbClient,
+      actor,
+      id,
+      idempotencyKey
+    );
+    res.status(202).json({ success: true, data: result });
   } catch (err) {
     sendAdminError(res, err);
   }

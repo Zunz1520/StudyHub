@@ -61,7 +61,7 @@ export interface TutorChatResponse {
   practiceItem?: PracticeItem | null;
   studentContextSummary?: {
     subject: string;
-    grade: number;
+    grade: number | null;
     topicMasteryStatus: "assessed" | "not_assessed";
     currentLessonTitle: string | null;
     knowledgeGapsCount: number;
@@ -72,7 +72,7 @@ export interface TutorConversationSummary {
   id: string;
   title: string;
   subject_id: string;
-  grade: number;
+  grade: number | null;
   mode?: TutorMode;
   source_mode?: SourceMode;
   lesson_id?: string | null;
@@ -91,8 +91,8 @@ export const tutorApi = {
     conversationId?: string | null;
     mode: TutorMode;
     sourceMode: SourceMode;
-    subject: string;
-    grade: number;
+    subject?: string;
+    grade?: number | null;
     textbookSeries: string;
     lessonId?: string | null;
     topicTitle?: string | null;
@@ -106,7 +106,7 @@ export const tutorApi = {
       const hybrid = await callHybridAiEngine({
         prompt: payload.message,
         subject: payload.subject,
-        grade: payload.grade,
+        grade: payload.grade ?? undefined,
         mode: payload.mode,
         sourceMode: payload.sourceMode,
         lessonId: payload.lessonId ?? null,
@@ -145,7 +145,7 @@ export const tutorApi = {
         profileId: existing?.profileId ?? "demo-profile-main",
         title: existing?.title ?? (payload.message.slice(0, 48) || "Cuộc trò chuyện AI"),
         subject: payload.subject,
-        grade: payload.grade,
+        grade: payload.grade ?? null,
         mode: payload.mode,
         sourceMode: payload.sourceMode,
         lessonId: payload.lessonId ?? null,
@@ -181,7 +181,12 @@ export const tutorApi = {
         sourceMode: payload.sourceMode,
         answer: hybrid.answer,
         evidenceStatus: hybrid.evidenceStatus,
-        answerType: hybrid.aiEngineMode === "live_gemini" ? "mixed" : "source_based",
+        answerType:
+          hybrid.evidenceStatus === "no_sources"
+            ? "supplementary"
+            : hybrid.aiEngineMode === "live_gemini"
+              ? "mixed"
+              : "source_based",
         aiEngineMode: hybrid.aiEngineMode,
         sourceAttribution: hybrid.sourceAttribution,
         intent: hybrid.intent,
@@ -220,7 +225,7 @@ export const tutorApi = {
     question: string;
     studentAttempt?: string;
     subject: string;
-    grade: number;
+    grade?: number | null;
     lessonId?: string | null;
   }): Promise<{
     hint: string;
@@ -232,7 +237,7 @@ export const tutorApi = {
       const hybrid = await callHybridAiEngine({
         prompt: `Gợi ý từng bước (không giải trọn vẹn): ${payload.question}. Học sinh thử: ${payload.studentAttempt ?? "chưa có"}`,
         subject: payload.subject,
-        grade: payload.grade,
+        grade: payload.grade ?? undefined,
         mode: "hint",
         lessonId: payload.lessonId ?? null,
       });

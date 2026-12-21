@@ -4,6 +4,7 @@ import type { AuthenticatedRequest } from "../middleware/auth";
 import { DiagnosisHttpError } from "../diagnosis/validators";
 import {
   approveDocument,
+  createDocumentViewLink,
   createDocumentRecord,
   createDocumentTextRecord,
   deleteDocument,
@@ -71,6 +72,11 @@ function assertAuth(req: AuthenticatedRequest) {
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function withoutStorageLocation(document: Record<string, unknown>) {
+  const { storage_bucket: _storageBucket, storage_path: _storagePath, ...safeDocument } = document;
+  return safeDocument;
+}
+
 export async function listDocumentsController(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const { authUser, supabase } = assertAuth(req);
@@ -79,7 +85,10 @@ export async function listDocumentsController(req: AuthenticatedRequest, res: Re
 
     res.status(200).json({
       success: true,
-      data: payload,
+      data: {
+        ...payload,
+        documents: payload.documents.map(withoutStorageLocation),
+      },
     });
   } catch (err) {
     sendError(res, err);
@@ -97,7 +106,25 @@ export async function getDocumentDetailController(req: AuthenticatedRequest, res
 
     res.status(200).json({
       success: true,
-      data: { document: doc },
+      data: { document: withoutStorageLocation(doc) },
+    });
+  } catch (err) {
+    sendError(res, err);
+  }
+}
+
+export async function getDocumentViewController(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const { authUser, supabase } = assertAuth(req);
+    const id = req.params.id;
+    if (!id || !UUID_REGEX.test(id)) {
+      throw new DiagnosisHttpError(400, "VALIDATION_ERROR", "Valid document ID is required.");
+    }
+
+    const view = await createDocumentViewLink(supabase, id, authUser.appRole, authUser.id);
+    res.status(200).json({
+      success: true,
+      data: view,
     });
   } catch (err) {
     sendError(res, err);

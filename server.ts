@@ -33,6 +33,7 @@ import {
   type DemoAuthenticatedRequest,
 } from "./server/auth/demoAuth";
 import { routeHybridAiRequest } from "./server/ai/hybridAiRouter";
+import { GeminiServiceError } from "./server/ai/geminiService";
 import { createRateLimiter } from "./server/middleware/rateLimit";
 import {
   STUDYHUB_AI_MODEL,
@@ -135,7 +136,7 @@ app.post("/api/auth/demo/logout", authRateLimiter, (req, res) => {
   res.status(200).json({ success: true, data: { loggedOut: true } });
 });
 
-// Hybrid AI Router endpoint: Gemini live when configured + curated 6-subject local fallback
+// Hybrid AI Router endpoint: Gemini live when configured + curriculum-filtered local fallback
 app.post("/api/ai/hybrid", geminiRateLimiter, async (req, res) => {
   const token = extractBearerTokenFromRequest(req);
   const demoSession = verifyDemoSessionToken(token);
@@ -193,20 +194,38 @@ app.post("/api/ai/hybrid", geminiRateLimiter, async (req, res) => {
     return;
   }
 
-  const response = await routeHybridAiRequest({
-    prompt: prompt || "Hãy tóm tắt tài liệu sau.",
-    subject: typeof body.subject === "string" ? body.subject : undefined,
-    grade: typeof body.grade === "number" ? body.grade : undefined,
-    mode: typeof body.mode === "string" ? body.mode : undefined,
-    sourceMode: typeof body.sourceMode === "string" ? body.sourceMode : undefined,
-    lessonId: typeof body.lessonId === "string" ? body.lessonId : null,
-    topicTitle: typeof body.topicTitle === "string" ? body.topicTitle : null,
-    documentText,
-    intentOverride:
-      typeof body.intentOverride === "string"
-        ? (body.intentOverride as any)
-        : undefined,
-  });
+  let response: Awaited<ReturnType<typeof routeHybridAiRequest>>;
+  try {
+    response = await routeHybridAiRequest({
+      prompt: prompt || "Hãy tóm tắt tài liệu sau.",
+      subject: typeof body.subject === "string" ? body.subject : undefined,
+      grade: typeof body.grade === "number" ? body.grade : undefined,
+      mode: typeof body.mode === "string" ? body.mode : undefined,
+      sourceMode: typeof body.sourceMode === "string" ? body.sourceMode : undefined,
+      lessonId: typeof body.lessonId === "string" ? body.lessonId : null,
+      topicTitle: typeof body.topicTitle === "string" ? body.topicTitle : null,
+      documentText,
+      intentOverride:
+        typeof body.intentOverride === "string"
+          ? (body.intentOverride as any)
+          : undefined,
+    });
+  } catch (err) {
+    if (
+      err instanceof GeminiServiceError &&
+      err.category === "upstream_unavailable"
+    ) {
+      res.status(503).json({
+        success: false,
+        error: {
+          code: "GEMINI_UNAVAILABLE",
+          message: err.message,
+        },
+      });
+      return;
+    }
+    throw err;
+  }
 
   res.status(200).json({
     success: true,

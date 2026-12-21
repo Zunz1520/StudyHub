@@ -15,9 +15,9 @@ import {
   BookOpen,
   Trash2,
   X,
+  RefreshCw,
   GraduationCap,
   ShieldCheck,
-  Info,
   HelpCircle,
   Lightbulb,
   History,
@@ -40,30 +40,41 @@ import {
   tutorApi,
   type TutorMode,
   type SourceMode,
-  type EvidenceStatus,
-  type AnswerType,
   type ResolvedSourceCitation,
   type PracticeItem,
   type SocraticStepInfo,
   type ExplanationBlocks,
   type TutorConversationSummary,
 } from "../../../lib/tutorApi";
+import { canonicalizeSubject } from "../../../../server/learning/subjectTaxonomy";
 import { getGradeScopeBadge } from "../../../config/curriculumScope";
 
 interface StructuredMessageMeta {
-  evidenceStatus: EvidenceStatus;
-  answerType: AnswerType;
   resolvedSources: ResolvedSourceCitation[];
   relatedTopics: string[];
   suggestedQuestion: string | null;
   mode: TutorMode;
-  aiEngineMode?: "live_gemini" | "local_fallback";
-  sourceAttribution?: string;
   intent?: AiIntentType;
   socraticStep?: SocraticStepInfo | null;
   explanationBlocks?: ExplanationBlocks | null;
   practiceItem?: PracticeItem | null;
 }
+
+interface TutorRetryRequest {
+  prompt: string;
+  mode: TutorMode;
+  sourceMode: SourceMode;
+  intentOverride?: AiIntentType;
+  ocrText: string;
+  imagePreview?: string;
+  imageMimeType?: string;
+  difficulty: "easy" | "medium" | "hard";
+}
+
+type MessageRetryAction =
+  | { kind: "chat"; request: TutorRetryRequest }
+  | { kind: "hint"; question: string }
+  | { kind: "practice"; practiceId: string };
 
 interface Message {
   id: string;
@@ -75,6 +86,7 @@ interface Message {
   meta?: StructuredMessageMeta;
   isStreaming?: boolean;
   feedbackSent?: string;
+  retryAction?: MessageRetryAction;
 }
 
 const SUBJECT_OPTIONS = [
@@ -107,42 +119,16 @@ const SOURCE_MODE_OPTIONS: Array<{ id: SourceMode; label: string }> = [
   { id: "general", label: "Kiến thức tổng quát" },
 ];
 
-function getEvidenceBadgeInfo(status: EvidenceStatus): {
-  label: string;
-  tone: "sage" | "amber" | "neutral";
-  detail: string;
-} {
-  if (status === "supported") {
-    return {
-      label: "Dựa trên tài liệu đã xác minh",
-      tone: "sage",
-      detail: "Đối chiếu từ nguồn học liệu đã kiểm duyệt của StudyHub",
-    };
-  }
-  if (status === "partially_supported") {
-    return {
-      label: "Kết hợp tài liệu & kiến thức bổ trợ",
-      tone: "amber",
-      detail: "Một phần dựa trên tài liệu StudyHub, phần mở rộng là kiến thức bổ trợ",
-    };
-  }
-  return {
-    label: "Kiến thức bổ trợ (Chưa có tài liệu xác minh)",
-    tone: "neutral",
-    detail: "Thư viện xác minh StudyHub chưa có tài liệu khớp câu hỏi này",
-  };
-}
-
 interface AIAssistantPageProps {
   onOpenAuth?: () => void;
   onNavigatePricing?: () => void;
 }
 
-const buildWelcomeMessage = (subject: string, grade: number, textbookSeries: string): Message => ({
+const buildWelcomeMessage = (subject: string, grade: number | null, textbookSeries: string): Message => ({
   id: "welcome",
   role: "assistant",
   content:
-    `Xin chào! Mình là **StudyHub AI Tutor**, trợ lý học tập cá nhân hóa cho học sinh THCS & THPT theo chương trình GDPT 2018 (${subject} · Lớp ${grade} · ${textbookSeries}).\n\nHỗ trợ đầy đủ 6 môn (**Toán học, Vật lý, Hóa học, Sinh học, Tin học, Tiếng Anh**). Chọn môn học, khối lớp và một trong 4 chế độ học (**Gia sư**, **Socratic**, **Giải thích**, **Luyện tập**) ở thanh trên để bắt đầu!`,
+    `Xin chào! Mình là **StudyHub AI Tutor**, trợ lý học tập cho chương trình GDPT 2018 (${subject || "Tự nhận diện môn"} · ${grade ? `Lớp ${grade}` : "Chưa chọn lớp"} · ${textbookSeries}).\n\nBạn có thể chọn môn học hoặc để AI nhận diện môn từ câu hỏi, chọn khối lớp và một trong 4 chế độ học (**Gia sư**, **Socratic**, **Giải thích**, **Luyện tập**) ở thanh trên để bắt đầu!`,
   timestamp: new Date(),
 });
 
@@ -177,8 +163,8 @@ export default function AIAssistantPage({
   const [extractedText, setExtractedText] = useState<string>("");
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
 
-  const [subject, setSubject] = useState<string>("Toán học");
-  const [grade, setGrade] = useState<number>(10);
+  const [subject, setSubject] = useState<string>("");
+  const [grade, setGrade] = useState<number | null>(null);
   const [textbookSeries, setTextbookSeries] = useState<string>("GDPT 2018 – Kết nối tri thức");
   const [lessons, setLessons] = useState<Array<{ id: string; code: string; title: string }>>([]);
   const [selectedLessonId, setSelectedLessonId] = useState<string>("");
@@ -198,7 +184,7 @@ export default function AIAssistantPage({
       id: "welcome",
       role: "assistant",
       content:
-        "Xin chào! Mình là **StudyHub AI Tutor**, trợ lý học tập cá nhân hóa cho học sinh THCS & THPT theo chương trình GDPT 2018.\n\nHỗ trợ đầy đủ 6 môn (**Toán học, Vật lý, Hóa học, Sinh học, Tin học, Tiếng Anh**). Chọn môn học, khối lớp và một trong 4 chế độ học (**Gia sư**, **Socratic**, **Giải thích**, **Luyện tập**) ở thanh trên để bắt đầu!",
+        "Xin chào! Mình là **StudyHub AI Tutor**, trợ lý học tập cho chương trình GDPT 2018.\n\nBạn có thể chọn môn học hoặc để AI nhận diện môn từ câu hỏi, chọn khối lớp và một trong 4 chế độ học (**Gia sư**, **Socratic**, **Giải thích**, **Luyện tập**) ở thanh trên để bắt đầu!",
       timestamp: new Date(),
     },
   ]);
@@ -223,6 +209,27 @@ export default function AIAssistantPage({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const streamIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const contextEpochRef = useRef(0);
+
+  const invalidatePendingAiResponse = () => {
+    contextEpochRef.current += 1;
+    if (streamIntervalRef.current) {
+      clearInterval(streamIntervalRef.current);
+      streamIntervalRef.current = null;
+    }
+    setIsAiResponding(false);
+  };
+
+  const resetChatForContext = (nextSubject: string, nextGrade: number | null) => {
+    invalidatePendingAiResponse();
+    setConversationId(null);
+    setSelectedLessonId("");
+    setPracticeAnswers({});
+    setPracticeShowHint({});
+    setPracticeVerifying({});
+    setPracticeResults({});
+    setMessages([buildWelcomeMessage(nextSubject, nextGrade, textbookSeries)]);
+  };
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -236,6 +243,7 @@ export default function AIAssistantPage({
 
   // Reset conversation & curriculum state when auth session epoch changes
   useEffect(() => {
+    contextEpochRef.current += 1;
     if (streamIntervalRef.current) {
       clearInterval(streamIntervalRef.current);
       streamIntervalRef.current = null;
@@ -284,10 +292,10 @@ export default function AIAssistantPage({
         return;
       }
       try {
-        const loadedLessons = await tutorApi.getCurriculumLessons(subject, grade);
+        const loadedLessons =
+          subject && grade !== null ? await tutorApi.getCurriculumLessons(subject, grade) : [];
         if (active) {
           setLessons(loadedLessons);
-          setSelectedLessonId("");
         }
       } catch (err) {
         if ((err as any)?.name === "AbortError") return;
@@ -324,15 +332,32 @@ export default function AIAssistantPage({
   }, [authStatus, isDemoMode, supabaseConfigured, sessionEpoch]);
 
   const handleLoadConversation = async (convId: string) => {
+    invalidatePendingAiResponse();
+    setPracticeAnswers({});
+    setPracticeShowHint({});
+    setPracticeVerifying({});
+    setPracticeResults({});
+    const requestContextEpoch = contextEpochRef.current;
     try {
       const detail = await tutorApi.getConversationDetail(convId);
+      if (requestContextEpoch !== contextEpochRef.current) return;
       setConversationId(detail.conversation.id);
       if (detail.conversation.mode) setTutorMode(detail.conversation.mode);
       if (detail.conversation.source_mode) setSourceMode(detail.conversation.source_mode);
-      if (detail.conversation.subject_id) setSubject(detail.conversation.subject_id);
-      if (detail.conversation.grade) setGrade(detail.conversation.grade);
+      const storedSubject = detail.conversation.subject_id || "";
+      setSubject(canonicalizeSubject(storedSubject) || storedSubject);
+      setGrade(detail.conversation.grade ?? null);
+      setSelectedLessonId(detail.conversation.lesson_id || "");
 
-      const loadedMessages: Message[] = detail.messages.map((m) => ({
+      const loadedMessages: Message[] = detail.messages
+        .filter(
+          (m) =>
+            !(
+              m.role === "assistant" &&
+              m.metadata?.aiEngineMode === "local_fallback"
+            )
+        )
+        .map((m) => ({
         id: m.id,
         role: m.role,
         content: m.content,
@@ -340,21 +365,17 @@ export default function AIAssistantPage({
         meta:
           m.role === "assistant"
             ? {
-                evidenceStatus: m.evidence_status || "no_sources",
-                answerType: m.answer_type || "supplementary",
                 resolvedSources: Array.isArray(m.citations) ? m.citations : [],
                 relatedTopics: Array.isArray(m.metadata?.relatedTopics) ? m.metadata.relatedTopics : [],
                 suggestedQuestion: m.metadata?.suggestedQuestion || null,
                 mode: m.mode || detail.conversation.mode || "tutor",
-                aiEngineMode: m.metadata?.aiEngineMode,
-                sourceAttribution: m.metadata?.sourceAttribution,
                 intent: m.metadata?.intent,
                 socraticStep: m.metadata?.socraticStep || null,
                 explanationBlocks: m.metadata?.explanationBlocks || null,
                 practiceItem: m.metadata?.practiceItem || null,
               }
             : undefined,
-      }));
+        }));
 
       setMessages(loadedMessages.length > 0 ? loadedMessages : []);
     } catch (err: any) {
@@ -464,20 +485,28 @@ export default function AIAssistantPage({
   const handleSendMessage = async (
     e?: React.FormEvent,
     overridePrompt?: string,
-    intentOverride?: AiIntentType
+    intentOverride?: AiIntentType,
+    retryRequest?: TutorRetryRequest
   ) => {
     if (e) e.preventDefault();
-    const candidatePrompt = (overridePrompt ?? inputValue).trim();
-    if (!candidatePrompt && !selectedChatImage && tutorMode !== "practice" && !intentOverride) return;
+    const candidatePrompt = (retryRequest?.prompt ?? overridePrompt ?? inputValue).trim();
+    const activeMode =
+      retryRequest?.mode ??
+      (intentOverride === "generate_quiz" ? "practice" : tutorMode);
+    const activeSourceMode = retryRequest?.sourceMode ?? sourceMode;
+    const activeIntentOverride = retryRequest?.intentOverride ?? intentOverride;
+    const currentOcrRef = retryRequest?.ocrText ?? extractedText;
+    const currentImgPreview = retryRequest
+      ? retryRequest.imagePreview
+      : selectedChatImage || undefined;
+    const currentImgMime = retryRequest
+      ? retryRequest.imageMimeType
+      : selectedChatImageMime;
+    const activeDifficulty = retryRequest?.difficulty ?? practiceDifficulty;
+    if (!candidatePrompt && !currentImgPreview && activeMode !== "practice" && !activeIntentOverride) return;
     if (isAiResponding) return;
+    const requestContextEpoch = contextEpochRef.current;
     setTierUpsellNotice(null);
-
-    const currentOcrRef = extractedText;
-    const currentImgPreview = selectedChatImage || undefined;
-    const currentImgMime = selectedChatImageMime;
-    const activeMode: TutorMode =
-      intentOverride === "generate_quiz" ? "practice" : tutorMode;
-    const activeSourceMode = sourceMode;
 
     if (!overridePrompt) setInputValue("");
     setSelectedChatImage(null);
@@ -486,7 +515,7 @@ export default function AIAssistantPage({
     const effectivePrompt =
       candidatePrompt ||
       (activeMode === "practice"
-        ? `Tạo câu hỏi luyện tập mức độ ${practiceDifficulty} về ${
+        ? `Tạo câu hỏi luyện tập mức độ ${activeDifficulty} về ${
             lessons.find((l) => l.id === selectedLessonId)?.title || subject
           }`
         : "Giải bài tập từ hình ảnh tải lên");
@@ -530,22 +559,19 @@ export default function AIAssistantPage({
           ocrText: currentOcrRef || undefined,
           imageBase64: base64Data || undefined,
           imageMimeType: currentImgMime || undefined,
-          difficulty: practiceDifficulty,
-          intentOverride,
+          difficulty: activeDifficulty,
+          intentOverride: activeIntentOverride,
         });
 
+        if (requestContextEpoch !== contextEpochRef.current) return;
         setConversationId(data.conversationId);
         refreshConversations();
 
         const meta: StructuredMessageMeta = {
-          evidenceStatus: data.evidenceStatus,
-          answerType: data.answerType,
           resolvedSources: data.resolvedSources,
           relatedTopics: data.relatedTopics,
           suggestedQuestion: data.suggestedQuestion,
           mode: data.mode,
-          aiEngineMode: data.aiEngineMode,
-          sourceAttribution: data.sourceAttribution,
           intent: data.intent,
           socraticStep: data.socraticStep,
           explanationBlocks: data.explanationBlocks,
@@ -554,7 +580,7 @@ export default function AIAssistantPage({
 
         streamAssistantMessage(data.answer, meta);
       } else if (!requiresSupabaseAuth) {
-        // Offline / unconfigured local preview fallback via /api/gemini/generate
+        // Direct Gemini response for unconfigured preview environments.
         const response = await fetch("/api/gemini/generate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -569,9 +595,8 @@ export default function AIAssistantPage({
         });
         const raw = await response.json();
         if (!response.ok) throw new Error(raw?.error || "Lỗi kết nối AI.");
+        if (requestContextEpoch !== contextEpochRef.current) return;
         const meta: StructuredMessageMeta = {
-          evidenceStatus: raw.evidenceStatus || "no_sources",
-          answerType: raw.answerType || "supplementary",
           resolvedSources: raw.resolvedSources || [],
           relatedTopics: raw.relatedTopics || [],
           suggestedQuestion: raw.suggestedQuestion || null,
@@ -581,14 +606,28 @@ export default function AIAssistantPage({
       } else {
         throw new Error("Phiên Supabase chưa sẵn sàng. Vui lòng đăng nhập lại.");
       }
-    } catch (error: any) {
+    } catch {
+      if (requestContextEpoch !== contextEpochRef.current) return;
       setMessages((prev) => [
         ...prev,
         {
           id: Math.random().toString(),
           role: "assistant",
-          content: `**Không thể xử lý yêu cầu:** ${error.message || "Vui lòng thử lại sau."}`,
+          content: "AI Tutor hiện chưa thể trả lời. Vui lòng thử lại.",
           timestamp: new Date(),
+          retryAction: {
+            kind: "chat",
+            request: {
+              prompt: effectivePrompt,
+              mode: activeMode,
+              sourceMode: activeSourceMode,
+              intentOverride: activeIntentOverride,
+              ocrText: currentOcrRef,
+              imagePreview: currentImgPreview,
+              imageMimeType: currentImgMime ?? undefined,
+              difficulty: activeDifficulty,
+            },
+          },
         },
       ]);
       setIsAiResponding(false);
@@ -635,15 +674,18 @@ export default function AIAssistantPage({
     }, 8);
   };
 
-  const handleRequestHint = async () => {
-    const q = inputValue.trim() || messages.filter((m) => m.role === "user").slice(-1)[0]?.content;
+  const handleRequestHint = async (questionOverride?: string) => {
+    const q =
+      questionOverride ??
+      (inputValue.trim() ||
+        messages.filter((m) => m.role === "user").slice(-1)[0]?.content);
     if (!q || isRequestingHint) return;
     setIsRequestingHint(true);
     try {
       const res = await tutorApi.requestHint({
         question: q,
         subject,
-        grade,
+        grade: grade ?? undefined,
         lessonId: selectedLessonId || null,
       });
       setMessages((prev) => [
@@ -654,8 +696,6 @@ export default function AIAssistantPage({
           content: `**Gợi ý từng bước:**\n\n${res.hint}`,
           timestamp: new Date(),
           meta: {
-            evidenceStatus: res.evidenceStatus,
-            answerType: res.resolvedSources.length > 0 ? "source_based" : "supplementary",
             resolvedSources: res.resolvedSources,
             relatedTopics: [],
             suggestedQuestion: res.guidingQuestion,
@@ -663,14 +703,15 @@ export default function AIAssistantPage({
           },
         },
       ]);
-    } catch (err: any) {
+    } catch {
       setMessages((prev) => [
         ...prev,
         {
           id: Math.random().toString(),
           role: "assistant",
-          content: `**Không thể lấy gợi ý:** ${err.message}`,
+          content: "AI Tutor chưa thể tạo gợi ý lúc này. Vui lòng thử lại.",
           timestamp: new Date(),
+          retryAction: { kind: "hint", question: q },
         },
       ]);
     } finally {
@@ -685,14 +726,15 @@ export default function AIAssistantPage({
     try {
       const result = await tutorApi.verifyPracticeAnswer({ practiceId, answer: ans });
       setPracticeResults((prev) => ({ ...prev, [practiceId]: result }));
-    } catch (err: any) {
+    } catch {
       setMessages((prev) => [
         ...prev,
         {
           id: Math.random().toString(),
           role: "assistant",
-          content: `**Lỗi kiểm tra đáp án:** ${err.message}`,
+          content: "AI Tutor chưa thể kiểm tra đáp án lúc này. Vui lòng thử lại.",
           timestamp: new Date(),
+          retryAction: { kind: "practice", practiceId },
         },
       ]);
     } finally {
@@ -731,20 +773,7 @@ export default function AIAssistantPage({
   };
 
   const resetChatHistory = () => {
-    if (streamIntervalRef.current) {
-      clearInterval(streamIntervalRef.current);
-      streamIntervalRef.current = null;
-    }
-    setIsAiResponding(false);
-    setConversationId(null);
-    setMessages([
-      {
-        id: "welcome",
-        role: "assistant",
-        content: `Đã bắt đầu phiên học mới (${subject} · Lớp ${grade} · ${textbookSeries}). Bạn có thể đặt câu hỏi, tải ảnh đề bài, hoặc chọn chế độ **Luyện tập** để thử sức!`,
-        timestamp: new Date(),
-      },
-    ]);
+    resetChatForContext(subject, grade);
     setConfirmResetChat(false);
   };
 
@@ -845,7 +874,7 @@ export default function AIAssistantPage({
                           {conv.title}
                         </p>
                         <p className="text-[11px] text-[#858579] mt-0.5">
-                          {conv.subject_id} · Lớp {conv.grade} · {conv.mode || "tutor"}
+                          {conv.subject_id} · {conv.grade ? `Lớp ${conv.grade}` : "Chưa chọn lớp"} · {conv.mode || "tutor"}
                         </p>
                       </button>
                       <div className="flex items-center gap-1 shrink-0">
@@ -1057,9 +1086,17 @@ export default function AIAssistantPage({
             <select
               aria-label="Môn học"
               value={subject}
-              onChange={(e) => setSubject(e.target.value)}
+              onChange={(e) => {
+                const nextSubject = e.target.value;
+                resetChatForContext(nextSubject, grade);
+                setSubject(nextSubject);
+              }}
               className="px-2.5 py-1 rounded-lg bg-[#F3F1E6] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730]"
             >
+              <option value="">Tự nhận diện môn</option>
+              {subject && !SUBJECT_OPTIONS.includes(subject) && (
+                <option value={subject}>{subject}</option>
+              )}
               {SUBJECT_OPTIONS.map((item) => (
                 <option key={item} value={item}>
                   {item}
@@ -1069,10 +1106,15 @@ export default function AIAssistantPage({
 
             <select
               aria-label="Khối lớp"
-              value={grade}
-              onChange={(e) => setGrade(Number(e.target.value))}
+              value={grade ?? ""}
+              onChange={(e) => {
+                const nextGrade = e.target.value ? Number(e.target.value) : null;
+                resetChatForContext(subject, nextGrade);
+                setGrade(nextGrade);
+              }}
               className="px-2.5 py-1 rounded-lg bg-[#F3F1E6] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730]"
             >
+              <option value="">Chưa chọn lớp</option>
               {GRADE_OPTIONS.map((g) => (
                 <option key={g} value={g}>
                   Lớp {g} ({getGradeScopeBadge(g)})
@@ -1084,7 +1126,10 @@ export default function AIAssistantPage({
               <select
                 aria-label="Bài học"
                 value={selectedLessonId}
-                onChange={(e) => setSelectedLessonId(e.target.value)}
+                onChange={(e) => {
+                  resetChatForContext(subject, grade);
+                  setSelectedLessonId(e.target.value);
+                }}
                 className="px-2.5 py-1 rounded-lg bg-[#F3F1E6] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] max-w-[200px]"
               >
                 <option value="">-- Tất cả bài học --</option>
@@ -1124,9 +1169,9 @@ export default function AIAssistantPage({
           )}
           <AnimatePresence initial={false}>
             {messages.map((msg) => {
-              const badgeInfo = msg.meta ? getEvidenceBadgeInfo(msg.meta.evidenceStatus) : null;
               const practice = msg.meta?.practiceItem;
               const practiceResult = practice ? practiceResults[practice.practiceId] : null;
+              const retryAction = msg.retryAction;
 
               return (
                 <motion.div
@@ -1156,32 +1201,15 @@ export default function AIAssistantPage({
                         </div>
                       )}
 
-                      {msg.role === "assistant" && msg.meta && !msg.isStreaming && badgeInfo && (
-                        <div className="mb-3 pb-2 border-b border-[#E7E5DB] dark:border-[#2B3730] flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <EditorialBadge tone={badgeInfo.tone}>{badgeInfo.label}</EditorialBadge>
-                            {msg.meta.aiEngineMode === "live_gemini" && (
-                              <EditorialBadge tone="sage">
-                                {msg.meta.sourceAttribution || "Live Gemini"}
-                              </EditorialBadge>
-                            )}
-                            {msg.meta.aiEngineMode === "local_fallback" && (
-                              <EditorialBadge tone="amber">
-                                {msg.meta.sourceAttribution || "Kho kiến thức có sẵn (Chế độ dự phòng nội bộ)"}
-                              </EditorialBadge>
-                            )}
-                            {msg.meta.socraticStep && (
-                              <EditorialBadge tone="sage">
-                                Socratic Bước {msg.meta.socraticStep.currentStep}/{msg.meta.socraticStep.maxSteps}
-                              </EditorialBadge>
-                            )}
+                      {msg.role === "assistant" &&
+                        msg.meta?.socraticStep &&
+                        !msg.isStreaming && (
+                          <div className="mb-3">
+                            <EditorialBadge tone="sage">
+                              Socratic Bước {msg.meta.socraticStep.currentStep}/{msg.meta.socraticStep.maxSteps}
+                            </EditorialBadge>
                           </div>
-                          <span className="text-[11px] text-[#858579] flex items-center gap-1">
-                            <Info className="w-3 h-3" />
-                            {badgeInfo.detail}
-                          </span>
-                        </div>
-                      )}
+                        )}
 
                       {msg.role === "assistant" ? (
                         <div className="prose prose-sm dark:prose-invert max-w-none prose-headings:font-serif prose-headings:text-[#244B3B] dark:prose-headings:text-[#D5EBE1]">
@@ -1189,6 +1217,26 @@ export default function AIAssistantPage({
                         </div>
                       ) : (
                         <p className="whitespace-pre-wrap">{msg.content}</p>
+                      )}
+
+                      {msg.role === "assistant" && retryAction && !msg.isStreaming && (
+                        <button
+                          type="button"
+                          disabled={isAiResponding || isRequestingHint}
+                          onClick={() => {
+                            if (retryAction.kind === "chat") {
+                              void handleSendMessage(undefined, undefined, undefined, retryAction.request);
+                            } else if (retryAction.kind === "hint") {
+                              void handleRequestHint(retryAction.question);
+                            } else if (retryAction.kind === "practice") {
+                              void handleVerifyPractice(retryAction.practiceId);
+                            }
+                          }}
+                          className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-[#087D60]/30 px-2.5 py-1.5 text-xs font-medium text-[#087D60] hover:bg-[#E4EEE9] dark:hover:bg-[#23382E] disabled:opacity-50"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          Thử lại
+                        </button>
                       )}
 
                       {/* Structured Explanation Formula/Unit Quick Summary */}
@@ -1430,7 +1478,7 @@ export default function AIAssistantPage({
                 <div className="bg-[#FCFCF9] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] rounded-2xl px-4 py-3 text-xs flex items-center gap-2 text-[#858579]">
                   <Loader2 className="w-4 h-4 animate-spin text-[#087D60]" />
                   <span>
-                    StudyHub AI Tutor đang tổng hợp ngữ cảnh & học liệu ({subject} {grade})...
+                    StudyHub AI Tutor đang tổng hợp ngữ cảnh & học liệu ({subject} {grade ? `Lớp ${grade}` : "chưa chọn lớp"})...
                   </span>
                 </div>
               </div>
@@ -1459,7 +1507,7 @@ export default function AIAssistantPage({
                   const sourceText =
                     inputValue.trim() ||
                     extractedText.trim() ||
-                    `Tóm tắt trọng tâm bài học ${lessonTitle} (${subject} Lớp ${grade})`;
+                    `Tóm tắt trọng tâm bài học ${lessonTitle} (${subject}${grade ? ` Lớp ${grade}` : ""})`;
                   void handleSendMessage(undefined, sourceText, "summarize");
                 }}
                 className="px-2.5 py-1 rounded-lg bg-[#F3F1E6] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] hover:border-[#087D60] text-[11px] font-medium text-[#244B3B] dark:text-[#D5EBE1] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
@@ -1485,7 +1533,7 @@ export default function AIAssistantPage({
                     lessons.find((l) => l.id === selectedLessonId)?.title || subject;
                   const promptText =
                     inputValue.trim() ||
-                    `Tạo bộ câu hỏi trắc nghiệm ôn tập về ${lessonTitle} (${subject} Lớp ${grade})`;
+                    `Tạo bộ câu hỏi trắc nghiệm ôn tập về ${lessonTitle} (${subject}${grade ? ` Lớp ${grade}` : ""})`;
                   void handleSendMessage(undefined, promptText, "generate_quiz");
                 }}
                 className="px-2.5 py-1 rounded-lg bg-[#F3F1E6] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] hover:border-[#087D60] text-[11px] font-medium text-[#244B3B] dark:text-[#D5EBE1] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
@@ -1552,7 +1600,7 @@ export default function AIAssistantPage({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={handleRequestHint}
+                onClick={() => void handleRequestHint()}
                 disabled={isRequestingHint || isAiResponding}
                 className="px-3 py-2.5 rounded-xl bg-[#F3F1E6] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] hover:border-[#087D60] text-xs font-medium text-[#244B3B] dark:text-[#D5EBE1] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
                 title="Xin 1 gợi ý ngắn không lộ đáp án"

@@ -8,6 +8,7 @@ import {
   getDocumentDetailController,
   getDocumentExtractionController,
   getDocumentStatusController,
+  getDocumentViewController,
   getIngestionJobController,
   listDocumentsController,
   processDocumentController,
@@ -42,6 +43,7 @@ documentsRouter.use(docRateLimiter);
 documentsRouter.get("/", listDocumentsController);
 documentsRouter.post("/upload", upload.single("file"), uploadDocumentController);
 documentsRouter.post("/upload-text", uploadDocumentTextController);
+documentsRouter.get("/:id/view", getDocumentViewController);
 documentsRouter.get(
   "/rag-stats",
   requireRole("super_admin", "admin", "content_reviewer", "reviewer", "content_manager"),

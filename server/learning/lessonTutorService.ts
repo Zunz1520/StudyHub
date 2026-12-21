@@ -4,11 +4,11 @@ import type { SourceMode, TutorMode } from "../ai/conversationService";
 import { extractPlainTextFromLessonSection } from "../ai/hybridRetrieval";
 import { generateTutorHint, runTutorChat } from "../ai/tutorOrchestrator";
 import { LearningHttpError, assertSafeText, isUuidString } from "./contentValidator";
-import { canonicalizeSubject } from "./subjectTaxonomy";
+import { canonicalizeSubject, inferSubjectFromText } from "./subjectTaxonomy";
 
 export interface LessonTutorRequestInput {
   subjectId: string;
-  grade: number;
+  grade: number | null;
   curriculumId: string | null;
   chapterId: string | null;
   lessonId: string;
@@ -27,7 +27,7 @@ export function buildLessonContextPromptPrefix(params: {
   sectionExcerpt?: string | null;
   learningMode: LessonAiLearningMode;
   subjectId: string;
-  grade: number;
+  grade: number | null;
 }): string {
   const modeDesc: Record<LessonAiLearningMode, string> = {
     explain: "Chế độ GIẢI THÍCH: Giải thích trực quan nội dung mục đang học, làm rõ bản chất và kiến thức trọng tâm.",
@@ -38,7 +38,7 @@ export function buildLessonContextPromptPrefix(params: {
   };
 
   const parts = [
-    `[Ngữ cảnh bài học] Môn: ${params.subjectId} (Lớp ${params.grade}) | Bài: ${params.lessonTitle}`,
+    `[Ngữ cảnh bài học] Môn: ${params.subjectId || "tự nhận diện từ nội dung bài học"} (${params.grade === null ? "Chưa xác định lớp" : `Lớp ${params.grade}`}) | Bài: ${params.lessonTitle}`,
     modeDesc[params.learningMode],
   ];
   if (params.sectionTitle) {
@@ -111,7 +111,8 @@ export async function runLessonAiTutor(
     : "";
   let subjectId = canonicalizeSubject(rawSubject) || rawSubject;
   const gradeRaw = Number(body.grade ?? 0);
-  let grade = Number.isInteger(gradeRaw) && gradeRaw >= 6 && gradeRaw <= 12 ? gradeRaw : 0;
+  let grade: number | null =
+    Number.isInteger(gradeRaw) && gradeRaw >= 6 && gradeRaw <= 12 ? gradeRaw : null;
   let textbookSeries: string | undefined;
 
   const userMessage = assertSafeText(body.message ?? "", "message", { maxLength: 6000 });
@@ -174,15 +175,12 @@ export async function runLessonAiTutor(
   if (curriculumId) {
     const { data: currRow } = await supabase
       .from("curricula")
-      .select("subject, grade, textbook_series")
+      .select("subject, textbook_series")
       .eq("id", curriculumId)
       .maybeSingle();
     if (currRow) {
       if (!subjectId && currRow.subject) {
         subjectId = canonicalizeSubject(String(currRow.subject)) || String(currRow.subject);
-      }
-      if (!grade && typeof currRow.grade === "number") {
-        grade = currRow.grade;
       }
       if (currRow.textbook_series) {
         textbookSeries = String(currRow.textbook_series);
@@ -190,9 +188,11 @@ export async function runLessonAiTutor(
     }
   }
 
-  if (!subjectId) subjectId = "Toán học";
-  if (!grade) grade = 10;
-
+  if (!subjectId) {
+    subjectId =
+      inferSubjectFromText([lessonTitle, sectionTitle ?? "", userMessage].filter(Boolean).join(" ")) ||
+      "";
+  }
   // Load ALL published sections of the active lesson for complete grounding (never draft!)
   if (lessonContentId) {
     const { data: pubSections } = await supabase
@@ -265,7 +265,7 @@ export async function runLessonAiTutor(
       question: composedMessage,
       studentAttempt,
       subject: subjectId,
-      grade,
+      grade: grade ?? undefined,
       lessonId: resolvedNodeId,
     });
     return {

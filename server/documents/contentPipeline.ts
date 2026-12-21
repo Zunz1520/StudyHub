@@ -20,6 +20,25 @@ export interface NormalizedDetectedSection {
   kind: "heading" | "paragraph" | "formula" | "list" | "table";
   heading?: string;
   content: string;
+  pdf_page: number | null;
+  printed_page: string | null;
+  raw_start: number | null;
+  raw_end: number | null;
+  page_provenance: {
+    version: 1;
+    pages: Array<{
+      pdf_page: number;
+      printed_page: string | null;
+      raw_start: number;
+      raw_end: number;
+    }>;
+  };
+}
+
+export interface ExtractedPageText {
+  pdf_page: number;
+  text: string;
+  printed_page?: string | null;
 }
 
 export interface QualityValidationIssue {
@@ -91,7 +110,12 @@ export function detectNormalizedSections(normalizedText: string): NormalizedDete
     }
   }
 
-  const sections: NormalizedDetectedSection[] = [];
+  const sections: Array<
+    Omit<
+      NormalizedDetectedSection,
+      "pdf_page" | "printed_page" | "raw_start" | "raw_end" | "page_provenance"
+    >
+  > = [];
   let currentHeading: string | undefined;
 
   for (let i = 0; i < blocks.length; i += 1) {
@@ -166,7 +190,100 @@ export function detectNormalizedSections(normalizedText: string): NormalizedDete
     });
   }
 
-  return sections;
+  return sections.map((section) => ({
+    ...section,
+    pdf_page: null,
+    printed_page: null,
+    raw_start: null,
+    raw_end: null,
+    page_provenance: { version: 1, pages: [] },
+  }));
+}
+
+function normalizePrintedPageLabel(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const label = value.trim();
+  return /^(?:\d+|[ivxlcdm]+|[a-z]+-\d+)$/i.test(label) ? label : null;
+}
+
+function detectRawBlocks(pageText: string): Array<{ content: string; start: number; end: number }> {
+  const blocks: Array<{ content: string; start: number; end: number }> = [];
+  let blockStart: number | null = null;
+  let blockEnd = 0;
+  let offset = 0;
+
+  for (const line of pageText.split("\n")) {
+    const lineWithoutCarriageReturn = line.replace(/\r$/, "");
+    const firstContentCharacter = lineWithoutCarriageReturn.search(/\S/);
+    if (firstContentCharacter < 0) {
+      if (blockStart !== null) {
+        const content = cleanExtractedText(pageText.slice(blockStart, blockEnd));
+        if (content) blocks.push({ content, start: blockStart, end: blockEnd });
+        blockStart = null;
+      }
+    } else {
+      if (blockStart === null) blockStart = offset + firstContentCharacter;
+      blockEnd = offset + lineWithoutCarriageReturn.trimEnd().length;
+    }
+    offset += line.length + 1;
+  }
+
+  if (blockStart !== null) {
+    const content = cleanExtractedText(pageText.slice(blockStart, blockEnd));
+    if (content) blocks.push({ content, start: blockStart, end: blockEnd });
+  }
+
+  return blocks;
+}
+
+export function detectPageAwareSections(
+  pages: ExtractedPageText[]
+): NormalizedDetectedSection[] {
+  const sections: NormalizedDetectedSection[] = [];
+
+  for (const page of pages) {
+    if (!Number.isInteger(page.pdf_page) || page.pdf_page < 1) {
+      throw new Error("PDF physical page numbers must be positive 1-based integers.");
+    }
+    const printedPage = normalizePrintedPageLabel(page.printed_page);
+
+    for (const block of detectRawBlocks(page.text)) {
+      const detected = detectNormalizedSections(block.content);
+      for (const section of detected) {
+        const pageRef = {
+          pdf_page: page.pdf_page,
+          printed_page: printedPage,
+          raw_start: block.start,
+          raw_end: block.end,
+        };
+        const nextSection: NormalizedDetectedSection = {
+          ...section,
+          index: sections.length + 1,
+          pdf_page: page.pdf_page,
+          printed_page: printedPage,
+          raw_start: block.start,
+          raw_end: block.end,
+          page_provenance: { version: 1, pages: [pageRef] },
+        };
+        const previous = sections[sections.length - 1];
+        if (
+          previous?.kind === "paragraph" &&
+          nextSection.kind === "paragraph" &&
+          previous.heading === nextSection.heading &&
+          previous.page_provenance.pages[previous.page_provenance.pages.length - 1]
+            ?.pdf_page === page.pdf_page - 1
+        ) {
+          previous.content = `${previous.content}\n\n${nextSection.content}`;
+          previous.page_provenance.pages.push(pageRef);
+          previous.raw_end = nextSection.raw_end;
+        } else {
+          sections.push(nextSection);
+        }
+      }
+    }
+  }
+
+  return sections.map((section, index) => ({ ...section, index: index + 1 }));
 }
 
 export function analyzeAndValidateExtractedContent(params: {
@@ -174,6 +291,7 @@ export function analyzeAndValidateExtractedContent(params: {
   subject?: string | null;
   grade?: number | null;
   rawText: string;
+  pages?: ExtractedPageText[];
   rightsBasis?: string | null;
   sourceUrl?: string | null;
   contentMode?: ContentMode | string | null;
@@ -181,7 +299,9 @@ export function analyzeAndValidateExtractedContent(params: {
   const issues: QualityValidationIssue[] = [];
   const rawString = String(params.rawText || "");
   const normalizedText = cleanExtractedText(rawString);
-  const normalizedSections = detectNormalizedSections(normalizedText);
+  const normalizedSections = params.pages
+    ? detectPageAwareSections(params.pages)
+    : detectNormalizedSections(normalizedText);
 
   const charCount = normalizedText.length;
   const words = normalizedText ? normalizedText.split(/\s+/).filter(Boolean) : [];
@@ -315,11 +435,20 @@ export interface ChunkWithMetadata {
     permission_status: string;
     content_mode: ContentMode;
     section_heading?: string | null;
+    page_provenance: {
+      version: 1;
+      pages: Array<{
+        pdf_page: number;
+        printed_page: string | null;
+        raw_start: number;
+        raw_end: number;
+      }>;
+    };
   };
 }
 
 export function buildMetadataAwareChunks(
-  normalizedText: string,
+  normalizedText: string | NormalizedDetectedSection[],
   meta: {
     subject: string;
     grade: number;
@@ -335,27 +464,54 @@ export function buildMetadataAwareChunks(
   maxChunkChars = 900,
   overlapChars = 140
 ): ChunkWithMetadata[] {
-  const cleaned = cleanExtractedText(normalizedText);
-  if (!cleaned) return [];
+  const sections = Array.isArray(normalizedText)
+    ? normalizedText
+    : detectNormalizedSections(cleanExtractedText(normalizedText));
+  if (sections.length === 0) return [];
 
-  const sections = detectNormalizedSections(cleaned);
-  const segments: Array<{ heading: string | null; text: string }> = [];
+  const segments: Array<{
+    heading: string | null;
+    text: string;
+    pages: NormalizedDetectedSection["page_provenance"]["pages"];
+  }> = [];
 
   for (const s of sections) {
     if (s.kind === "heading") continue;
     segments.push({
       heading: s.heading || null,
       text: s.heading ? `[${s.heading}]\n${s.content}` : s.content,
+      pages: s.page_provenance.pages,
     });
   }
 
   if (segments.length === 0) {
-    segments.push({ heading: null, text: cleaned });
+    const fallbackText = Array.isArray(normalizedText)
+      ? normalizedText.map((section) => section.content).join("\n\n")
+      : cleanExtractedText(normalizedText);
+    if (!fallbackText) return [];
+    segments.push({ heading: null, text: fallbackText, pages: [] });
   }
 
   const chunks: ChunkWithMetadata[] = [];
   let buffer = "";
   let activeHeading: string | null = null;
+  let bufferPages: NormalizedDetectedSection["page_provenance"]["pages"] = [];
+
+  const mergePageRefs = (
+    left: NormalizedDetectedSection["page_provenance"]["pages"],
+    right: NormalizedDetectedSection["page_provenance"]["pages"]
+  ) => {
+    const seen = new Set(left.map((page) => `${page.pdf_page}:${page.raw_start}:${page.raw_end}`));
+    return [
+      ...left,
+      ...right.filter((page) => {
+        const key = `${page.pdf_page}:${page.raw_start}:${page.raw_end}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      }),
+    ];
+  };
 
   const pushBuffer = () => {
     const trimmed = buffer.trim();
@@ -376,6 +532,7 @@ export function buildMetadataAwareChunks(
         permission_status: meta.permissionStatus || "approved",
         content_mode: meta.contentMode || "AUTHORIZED_CONTENT",
         section_heading: activeHeading,
+        page_provenance: { version: 1, pages: bufferPages },
       },
     });
   };
@@ -402,8 +559,10 @@ export function buildMetadataAwareChunks(
         }
         activeHeading = seg.heading;
         buffer = seg.text.slice(start, end);
+        bufferPages = seg.pages;
         pushBuffer();
         buffer = "";
+        bufferPages = [];
         if (end >= seg.text.length) break;
         start = Math.max(end - overlapChars, start + 1);
       }
@@ -414,11 +573,14 @@ export function buildMetadataAwareChunks(
     if (candidate.length <= maxChunkChars) {
       if (!activeHeading && seg.heading) activeHeading = seg.heading;
       buffer = candidate;
+      bufferPages = mergePageRefs(bufferPages, seg.pages);
     } else {
       pushBuffer();
       const tail = overlapChars > 0 ? buffer.slice(-overlapChars) : "";
+      const previousPages = bufferPages;
       activeHeading = seg.heading;
       buffer = tail ? `${tail}\n${seg.text}` : seg.text;
+      bufferPages = mergePageRefs(tail ? previousPages : [], seg.pages);
     }
   }
 

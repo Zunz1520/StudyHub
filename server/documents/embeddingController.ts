@@ -61,8 +61,9 @@ export async function getDocumentChunksController(req: AuthenticatedRequest, res
 
     const { data: chunks, error } = await supabase
       .from("document_chunks")
-      .select("id, chunk_index, embedding_status, error_message, created_at, content")
+      .select("id, revision_id, chunk_index, embedding_status, error_message, created_at, content, revision:document_chunk_revisions!inner(status)")
       .eq("document_id", id)
+      .eq("revision.status", "active")
       .order("chunk_index", { ascending: true });
 
     if (error) {

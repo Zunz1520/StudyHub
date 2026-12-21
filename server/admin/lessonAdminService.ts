@@ -547,7 +547,7 @@ export async function updateAdminLesson(
 
   const { data: latestSections } = await dbClient
     .from("lesson_sections")
-    .select("section_key, title, section_type, sort_order, content_json, estimated_seconds")
+    .select("section_key, title, section_type, sort_order, content_json, metadata, estimated_seconds")
     .eq("lesson_id", lessonId)
     .order("sort_order", { ascending: true });
 

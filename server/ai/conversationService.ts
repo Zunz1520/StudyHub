@@ -18,7 +18,7 @@ export interface AiConversation {
   user_id: string;
   title: string;
   subject_id: string;
-  grade: number;
+  grade: number | null;
   mode?: TutorMode;
   source_mode?: SourceMode;
   lesson_id?: string | null;
@@ -48,7 +48,7 @@ export async function createConversation(
   options: {
     title?: string;
     subjectId?: string;
-    grade?: number;
+    grade?: number | null;
     mode?: TutorMode;
     sourceMode?: SourceMode;
     lessonId?: string | null;
@@ -60,8 +60,8 @@ export async function createConversation(
   const payload: Record<string, unknown> = {
     user_id: userId,
     title: options.title?.trim() || "Cuộc trò chuyện mới",
-    subject_id: options.subjectId?.trim() || "physics",
-    grade: typeof options.grade === "number" ? options.grade : 10,
+    subject_id: options.subjectId?.trim() || "",
+    grade: options.grade ?? null,
   };
 
   if (options.mode) payload.mode = options.mode;
@@ -88,7 +88,8 @@ export async function getConversationById(
   supabase: SupabaseClient,
   userId: string,
   conversationId: string,
-  isAdmin = false
+  isAdmin = false,
+  messageLimit?: number
 ): Promise<{ conversation: AiConversation; messages: AiMessage[] }> {
   let query = supabase
     .from("ai_conversations")
@@ -108,19 +109,32 @@ export async function getConversationById(
     throw new DiagnosisHttpError(404, "NOT_FOUND", "Conversation not found or access denied.");
   }
 
-  const { data: msgs, error: msgErr } = await supabase
+  const recentMessageLimit =
+    Number.isInteger(messageLimit) && (messageLimit ?? 0) > 0
+      ? messageLimit
+      : null;
+  let messagesQuery = supabase
     .from("ai_messages")
     .select("*")
-    .eq("conversation_id", conversationId)
-    .order("created_at", { ascending: true });
+    .eq("conversation_id", conversationId);
+  if (recentMessageLimit) {
+    messagesQuery = messagesQuery
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(recentMessageLimit);
+  } else {
+    messagesQuery = messagesQuery.order("created_at", { ascending: true });
+  }
+  const { data: msgs, error: msgErr } = await messagesQuery;
 
   if (msgErr) {
     throw new DiagnosisHttpError(500, "DATABASE_ERROR", `Failed to fetch conversation messages: ${msgErr.message}`);
   }
 
+  const messages = (msgs ?? []) as AiMessage[];
   return {
     conversation: conv as AiConversation,
-    messages: (msgs ?? []) as AiMessage[],
+    messages: recentMessageLimit ? messages.reverse() : messages,
   };
 }
 
@@ -158,6 +172,11 @@ export async function updateConversation(
     title?: string;
     mode?: TutorMode;
     sourceMode?: SourceMode;
+    subjectId?: string;
+    grade?: number | null;
+    textbookSeries?: string;
+    curriculumId?: string | null;
+    chapterId?: string | null;
     lessonId?: string | null;
     topicTitle?: string | null;
     socraticState?: SocraticState;
@@ -180,6 +199,11 @@ export async function updateConversation(
   }
   if (updates.mode !== undefined) patch.mode = updates.mode;
   if (updates.sourceMode !== undefined) patch.source_mode = updates.sourceMode;
+  if (updates.subjectId !== undefined) patch.subject_id = updates.subjectId.trim();
+  if (updates.grade !== undefined) patch.grade = updates.grade;
+  if (updates.textbookSeries !== undefined) patch.textbook_series = updates.textbookSeries.trim();
+  if (updates.curriculumId !== undefined) patch.curriculum_id = updates.curriculumId;
+  if (updates.chapterId !== undefined) patch.chapter_id = updates.chapterId;
   if (updates.lessonId !== undefined) patch.lesson_id = updates.lessonId;
   if (updates.topicTitle !== undefined) patch.topic_title = updates.topicTitle;
   if (updates.socraticState !== undefined) patch.socratic_state = updates.socraticState;

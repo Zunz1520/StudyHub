@@ -1,5 +1,9 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { canonicalizeSubject, isSameCanonicalSubject } from "../learning/subjectTaxonomy";
+import {
+  canonicalizeSubject,
+  inferSubjectFromText,
+  isSameCanonicalSubject,
+} from "../learning/subjectTaxonomy";
 
 export interface ResolvedMasteryItem {
   nodeId: string;
@@ -33,7 +37,7 @@ export interface ResolvedLearningResourceItem {
 }
 
 export interface StudentTutorContext {
-  grade: number;
+  grade: number | null;
   subject: string;
   textbookSeries: string;
   curriculumId: string | null;
@@ -57,7 +61,8 @@ export async function resolveStudentTutorContext(
   userId: string,
   options: {
     subject?: string;
-    grade?: number;
+    queryText?: string;
+    grade?: number | null;
     textbookSeries?: string;
     curriculumId?: string | null;
     chapterId?: string | null;
@@ -71,8 +76,8 @@ export async function resolveStudentTutorContext(
     grade:
       typeof options.grade === "number" && options.grade >= 6 && options.grade <= 12
         ? options.grade
-        : 10,
-    subject: requestedSubject || "Toán học",
+        : null,
+    subject: requestedSubject || inferSubjectFromText(options.queryText) || "",
     textbookSeries: options.textbookSeries?.trim() || "GDPT 2018 – Kết nối tri thức",
     curriculumId: options.curriculumId ?? null,
     chapterId: options.chapterId ?? null,
@@ -91,25 +96,16 @@ export async function resolveStudentTutorContext(
 
   try {
     // 1. Load student learning profile
-    const { data: profileRow } = await supabase
-      .from("student_learning_profiles")
-      .select("current_grade, selected_subjects, preferred_curriculum_id")
-      .eq("user_id", userId)
-      .maybeSingle();
-
     let effectiveGrade =
-      options.grade ??
-      (typeof profileRow?.current_grade === "number" ? profileRow.current_grade : 10);
+      typeof options.grade === "number" && options.grade >= 6 && options.grade <= 12
+        ? options.grade
+        : null;
     let effectiveSubject =
       requestedSubject ||
-      (Array.isArray(profileRow?.selected_subjects) && profileRow.selected_subjects[0]
-        ? canonicalizeSubject(String(profileRow.selected_subjects[0])) ||
-          String(profileRow.selected_subjects[0])
-        : "");
+      inferSubjectFromText(options.queryText) ||
+      "";
     let effectiveTextbook = options.textbookSeries?.trim() || "";
-    let effectiveCurriculumId =
-      options.curriculumId ||
-      (profileRow?.preferred_curriculum_id ? String(profileRow.preferred_curriculum_id) : null);
+    let effectiveCurriculumId = options.curriculumId || null;
     let effectiveChapterId = options.chapterId ?? null;
 
     // 2. Resolve current lesson / knowledge node and derive subject/grade/curriculum if present
@@ -193,18 +189,12 @@ export async function resolveStudentTutorContext(
           effectiveSubject =
             canonicalizeSubject(String(currRow.subject)) || String(currRow.subject);
         }
-        if (options.grade === undefined && typeof currRow.grade === "number") {
-          effectiveGrade = currRow.grade;
-        }
         if (!effectiveTextbook && currRow.textbook_series) {
           effectiveTextbook = String(currRow.textbook_series);
         }
       }
     }
 
-    if (!effectiveSubject) {
-      effectiveSubject = "Toán học";
-    }
     if (!effectiveTextbook) {
       effectiveTextbook = "GDPT 2018 – Kết nối tri thức";
     }
@@ -291,14 +281,18 @@ export async function resolveStudentTutorContext(
     });
 
     // 6. Verified external reference links matching canonical subject & grade (metadata-only!)
-    const { data: resRows } = await supabase
-      .from("document_external_links")
-      .select("id, title, url, source_name, subject, grade")
-      .eq("verification_status", "verified")
-      .eq("grade", effectiveGrade)
-      .limit(12);
+    let resRows: Array<Record<string, any>> = [];
+    if (effectiveGrade !== null) {
+      const { data } = await supabase
+        .from("document_external_links")
+        .select("id, title, url, source_name, subject, grade")
+        .eq("verification_status", "verified")
+        .eq("grade", effectiveGrade)
+        .limit(12);
+      resRows = (data ?? []) as Array<Record<string, any>>;
+    }
 
-    const approvedResources: ResolvedLearningResourceItem[] = (resRows ?? [])
+    const approvedResources: ResolvedLearningResourceItem[] = resRows
       .filter((r: any) => !r.subject || isSameCanonicalSubject(r.subject, effectiveSubject))
       .slice(0, 3)
       .map((r: any) => ({
@@ -330,7 +324,7 @@ export async function resolveStudentTutorContext(
 
 export function formatStudentContextForPrompt(ctx: StudentTutorContext): string {
   const lines: string[] = [
-    `Môn học: ${ctx.subject} | Khối lớp: ${ctx.grade} | Bộ sách: ${ctx.textbookSeries}`,
+    `Môn học: ${ctx.subject} | Khối lớp: ${ctx.grade ?? "Chưa xác định"} | Bộ sách: ${ctx.textbookSeries}`,
   ];
 
   if (ctx.currentLesson) {

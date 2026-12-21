@@ -5,6 +5,7 @@ import {
   analyzeAndValidateExtractedContent,
   buildMetadataAwareChunks,
   cleanExtractedText,
+  type NormalizedDetectedSection,
 } from "../documents/contentPipeline";
 import { canonicalizeSubject } from "../learning/subjectTaxonomy";
 
@@ -26,10 +27,20 @@ function getGeminiClient() {
   });
 }
 
-function isMissingColumnError(err: { message?: string; code?: string } | null | undefined): boolean {
-  if (!err) return false;
-  const msg = String(err.message || "").toLowerCase();
-  return err.code === "42703" || (msg.includes("column") && msg.includes("does not exist"));
+function getSingleRow<T>(data: T | T[] | null): T | null {
+  if (Array.isArray(data)) return data[0] ?? null;
+  return data;
+}
+
+function isPageAwareSection(value: unknown): value is NormalizedDetectedSection {
+  if (!value || typeof value !== "object") return false;
+  const section = value as Partial<NormalizedDetectedSection>;
+  return (
+    typeof section.content === "string" &&
+    !!section.page_provenance &&
+    section.page_provenance.version === 1 &&
+    Array.isArray(section.page_provenance.pages)
+  );
 }
 
 export function chunkDocumentText(text: string, maxChunkSize = 900, overlap = 140): string[] {
@@ -138,11 +149,16 @@ export async function processDocumentEmbeddingPipeline(
     );
   }
 
-  await supabase.from("document_chunks").delete().eq("document_id", documentId);
-
   const canonicalSubject = canonicalizeSubject(doc.subject) || String(doc.subject || "Tổng hợp");
+  const storedSections = Array.isArray(extraction.normalized_sections)
+    ? extraction.normalized_sections.filter(isPageAwareSection)
+    : [];
+  const normalizedSections =
+    storedSections.length === extraction.normalized_sections?.length
+      ? storedSections
+      : qualityReport.normalizedSections;
   const chunksWithMeta = buildMetadataAwareChunks(
-    qualityReport.normalizedText,
+    normalizedSections,
     {
       subject: canonicalSubject,
       grade: Number(doc.grade ?? 10),
@@ -163,22 +179,110 @@ export async function processDocumentEmbeddingPipeline(
     throw new DiagnosisHttpError(400, "BAD_REQUEST", "No valid text chunks generated from document.");
   }
 
-  const batchSize = 5;
-  let successCount = 0;
+  const sourceContentHash = qualityReport.contentHash;
+  if (doc.content_hash && doc.content_hash !== sourceContentHash) {
+    throw new DiagnosisHttpError(
+      409,
+      "STALE_EXTRACTION",
+      "Document content changed after extraction; re-extract it before indexing."
+    );
+  }
 
-  for (let i = 0; i < chunksWithMeta.length; i += batchSize) {
-    const batch = chunksWithMeta.slice(i, i + batchSize);
-    const chunkInserts = await Promise.all(
-      batch.map(async (chunkObj) => {
-        try {
+  const { data: activeRevision, error: activeRevisionError } = await supabase
+    .from("document_chunk_revisions")
+    .select("id, revision_number, expected_chunk_count, expected_embedding_count")
+    .eq("document_id", documentId)
+    .eq("source_content_hash", sourceContentHash)
+    .eq("embedding_model", EMBEDDING_MODEL)
+    .eq("expected_chunk_count", chunksWithMeta.length)
+    .eq("expected_embedding_count", chunksWithMeta.length)
+    .eq("status", "active")
+    .maybeSingle();
+  if (activeRevisionError) {
+    throw new DiagnosisHttpError(
+      500,
+      "DATABASE_ERROR",
+      `Could not check the active chunk revision: ${activeRevisionError.message}`
+    );
+  }
+  if (activeRevision) {
+    return {
+      success: true,
+      documentId,
+      totalChunks: activeRevision.expected_chunk_count,
+      successfulEmbeddings: activeRevision.expected_embedding_count,
+      model: EMBEDDING_MODEL,
+      dimension: EMBEDDING_DIMENSION,
+      revisionId: activeRevision.id,
+      revisionNumber: activeRevision.revision_number,
+      reused: true,
+    };
+  }
+
+  const { data: beginData, error: beginError } = await supabase.rpc(
+    "begin_document_chunk_revision",
+    {
+      p_document_id: documentId,
+      p_source_content_hash: sourceContentHash,
+      p_embedding_model: EMBEDDING_MODEL,
+      p_expected_chunk_count: chunksWithMeta.length,
+      p_job_id: null,
+      p_claim_token: null,
+    }
+  );
+  if (beginError) {
+    throw new DiagnosisHttpError(
+      500,
+      "REVISION_START_FAILED",
+      `Could not start a chunk revision: ${beginError.message}`
+    );
+  }
+  const revision = getSingleRow(beginData);
+  if (
+    !revision ||
+    typeof revision.revision_id !== "string" ||
+    typeof revision.build_token !== "string"
+  ) {
+    throw new DiagnosisHttpError(
+      409,
+      "REVISION_START_REJECTED",
+      "A chunk revision could not be started; another revision may already be building."
+    );
+  }
+
+  const batchSize = 5;
+  try {
+    for (let i = 0; i < chunksWithMeta.length; i += batchSize) {
+      const { data: renewed, error: renewError } = await supabase.rpc(
+        "renew_document_chunk_revision_lease",
+        {
+          p_revision_id: revision.revision_id,
+          p_build_token: revision.build_token,
+          p_job_id: null,
+          p_claim_token: null,
+        }
+      );
+      if (renewError) {
+        throw new Error(`Failed to renew chunk revision lease: ${renewError.message}`);
+      }
+      if (renewed !== true) {
+        throw new Error("Chunk revision lease was lost before persistence.");
+      }
+
+      const batch = chunksWithMeta.slice(i, i + batchSize);
+      const chunkInserts = await Promise.all(
+        batch.map(async (chunkObj) => {
           const vector = await generateTextEmbedding(chunkObj.content);
           return {
             document_id: documentId,
+            revision_id: revision.revision_id,
+            revision_build_token: revision.build_token,
             chunk_index: chunkObj.chunkIndex,
             content: chunkObj.content,
             metadata: {
               ...chunkObj.metadata,
               title: doc.title,
+              revision_id: revision.revision_id,
             },
             curriculum_id: chunkObj.metadata.curriculum_id,
             chapter_id: chunkObj.metadata.chapter_id,
@@ -192,81 +296,55 @@ export async function processDocumentEmbeddingPipeline(
             embedding_status: "completed",
             error_message: null,
           };
-        } catch (embedErr: any) {
-          console.warn(
-            `Failed to embed chunk ${chunkObj.chunkIndex} for doc ${documentId}:`,
-            embedErr.message
-          );
-          return {
-            document_id: documentId,
-            chunk_index: chunkObj.chunkIndex,
-            content: chunkObj.content,
-            metadata: {
-              ...chunkObj.metadata,
-              title: doc.title,
-            },
-            curriculum_id: chunkObj.metadata.curriculum_id,
-            chapter_id: chunkObj.metadata.chapter_id,
-            lesson_id: chunkObj.metadata.lesson_id,
-            textbook_series: chunkObj.metadata.textbook_series,
-            source_type: chunkObj.metadata.source_type,
-            content_mode: "AUTHORIZED_CONTENT",
-            token_count: chunkObj.tokenCount,
-            embedding: null,
-            embedding_model: EMBEDDING_MODEL,
-            embedding_status: "failed",
-            error_message: embedErr.message,
-          };
-        }
-      })
+        })
+      );
+
+      const { error: insertError } = await supabase
+        .from("document_chunks")
+        .insert(chunkInserts);
+      if (insertError) {
+        throw new Error(`Failed to persist chunk revision batch: ${insertError.message}`);
+      }
+    }
+
+    const { data: activated, error: activationError } = await supabase.rpc(
+      "activate_document_chunk_revision",
+      {
+        p_revision_id: revision.revision_id,
+        p_build_token: revision.build_token,
+        p_job_id: null,
+        p_claim_token: null,
+      }
     );
-
-    let insertRes = await supabase.from("document_chunks").insert(chunkInserts);
-    if (insertRes.error && isMissingColumnError(insertRes.error)) {
-      const legacyInserts = chunkInserts.map((c) => ({
-        document_id: c.document_id,
-        chunk_index: c.chunk_index,
-        content: c.content,
-        metadata: c.metadata,
-        embedding: c.embedding,
-        embedding_model: c.embedding_model,
-        embedding_status: c.embedding_status,
-        error_message: c.error_message,
-      }));
-      insertRes = await supabase.from("document_chunks").insert(legacyInserts);
+    if (activationError) {
+      throw new Error(`Failed to activate chunk revision: ${activationError.message}`);
     }
-
-    if (insertRes.error) {
-      console.error("Database insert error for document chunks:", insertRes.error);
-    } else {
-      successCount += chunkInserts.filter((c) => c.embedding_status === "completed").length;
+    if (activated !== true) {
+      throw new Error("Chunk revision was incomplete, stale, or no longer authorized.");
     }
-  }
-
-  if (successCount > 0) {
-    const statusUpdate = await supabase
-      .from("documents")
-      .update({
-        pipeline_status: "INDEXED",
-        processing_status: "ready",
-        quality_passed: true,
-      })
-      .eq("id", documentId);
-
-    if (statusUpdate.error && isMissingColumnError(statusUpdate.error)) {
-      await supabase
-        .from("documents")
-        .update({ processing_status: "ready" })
-        .eq("id", documentId);
+  } catch (error) {
+    const { error: failError } = await supabase.rpc("fail_document_chunk_revision", {
+      p_revision_id: revision.revision_id,
+      p_build_token: revision.build_token,
+      p_job_id: null,
+      p_claim_token: null,
+    });
+    if (failError) {
+      throw new Error(
+        `${error instanceof Error ? error.message : String(error)}; failed to mark revision as failed: ${failError.message}`
+      );
     }
+    throw error;
   }
 
   return {
     success: true,
     documentId,
     totalChunks: chunksWithMeta.length,
-    successfulEmbeddings: successCount,
+    successfulEmbeddings: chunksWithMeta.length,
     model: EMBEDDING_MODEL,
     dimension: EMBEDDING_DIMENSION,
+    revisionId: revision.revision_id,
+    revisionNumber: revision.revision_number,
   };
 }

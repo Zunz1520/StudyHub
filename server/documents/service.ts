@@ -52,29 +52,6 @@ async function recordDocumentStatusHistory(
   }
 }
 
-async function invalidateDocumentChunksForRag(
-  supabase: SupabaseClient,
-  documentId: string
-): Promise<void> {
-  const { error } = await supabase
-    .from("document_chunks")
-    .update({
-      embedding: null,
-      embedding_status: "revoked",
-    })
-    .eq("document_id", documentId);
-
-  if (error) {
-    await supabase
-      .from("document_chunks")
-      .update({
-        embedding: null,
-        embedding_status: "failed",
-      })
-      .eq("document_id", documentId);
-  }
-}
-
 export async function listDocuments(
   supabase: SupabaseClient,
   params: DocumentsQueryParams,
@@ -142,7 +119,7 @@ export async function getDocumentById(
       *,
       permissions:document_permissions(*),
       uploader:profiles!documents_uploaded_by_fkey(id, full_name, email),
-      jobs:document_ingestion_jobs(*)
+      jobs:document_ingestion_jobs(id, document_id, job_type, status, error_message, attempt_count, max_attempts, next_retry_at, started_at, completed_at, created_at, updated_at, result_metadata)
     `
     )
     .eq("id", id)
@@ -166,6 +143,47 @@ export async function getDocumentById(
   }
 
   return data;
+}
+
+export async function createDocumentViewLink(
+  supabase: SupabaseClient,
+  id: string,
+  appRole: UserRole,
+  userId: string
+) {
+  const document = await getDocumentById(supabase, id, appRole, userId);
+
+  if (
+    document.file_mime_type?.toLowerCase() !== "application/pdf" ||
+    !document.file_name?.toLowerCase().endsWith(".pdf")
+  ) {
+    throw new DiagnosisHttpError(415, "UNSUPPORTED_MEDIA_TYPE", "Only PDF documents can be viewed.");
+  }
+
+  const bucket = document.storage_bucket || PRIVATE_BUCKET;
+  if (
+    bucket !== PRIVATE_BUCKET ||
+    typeof document.storage_path !== "string" ||
+    !document.storage_path ||
+    document.storage_path.startsWith("inline://")
+  ) {
+    throw new DiagnosisHttpError(415, "UNSUPPORTED_MEDIA_TYPE", "This document cannot be viewed as a PDF.");
+  }
+
+  const expiresIn = 300;
+  const { data, error } = await supabase.storage
+    .from(PRIVATE_BUCKET)
+    .createSignedUrl(document.storage_path, expiresIn);
+
+  if (error || !data?.signedUrl) {
+    throw new DiagnosisHttpError(500, "STORAGE_ERROR", "Could not create a temporary PDF view link.");
+  }
+
+  return {
+    signedUrl: data.signedUrl,
+    title: document.title,
+    expiresIn,
+  };
 }
 
 export async function createDocumentRecord(
@@ -537,16 +555,20 @@ export async function approveDocument(
     }
   }
 
-  const nextProcessingStatus =
-    existingDoc.processing_status === "ready" ? "ready" : "completed";
+  const hasExtraction = Boolean(extraction);
+  const nextProcessingStatus = hasExtraction
+    ? existingDoc.processing_status === "ready"
+      ? "ready"
+      : "completed"
+    : "pending";
 
   let { data: doc, error: docErr } = await supabase
     .from("documents")
     .update({
       permission_status: "approved",
       processing_status: nextProcessingStatus,
-      pipeline_status: "APPROVED",
-      quality_passed: true,
+      pipeline_status: hasExtraction ? "APPROVED" : "EXTRACTION_PENDING",
+      quality_passed: hasExtraction,
       rejection_reason: null,
     })
     .eq("id", documentId)
@@ -663,8 +685,6 @@ export async function rejectDocument(
       { onConflict: "document_id" }
     );
 
-  await invalidateDocumentChunksForRag(supabase, documentId);
-
   await recordDocumentStatusHistory(supabase, {
     documentId,
     previousPermissionStatus: existingDoc.permission_status ?? null,
@@ -736,13 +756,20 @@ export async function revokeDocument(
       { onConflict: "document_id" }
     );
 
-  await invalidateDocumentChunksForRag(supabase, documentId);
-
-  await supabase
-    .from("document_ingestion_jobs")
-    .update({ status: "stopped", error_message: reason || "Revoked by administrator." })
-    .eq("document_id", documentId)
-    .in("status", ["pending", "running"]);
+  const { error: stopJobsError } = await supabase.rpc(
+    "stop_document_ingestion_jobs_for_revoked_document",
+    {
+      p_document_id: documentId,
+      p_error_message: reason || "Revoked by administrator.",
+    }
+  );
+  if (stopJobsError) {
+    throw new DiagnosisHttpError(
+      500,
+      "DATABASE_ERROR",
+      "Failed to stop document ingestion jobs after revocation."
+    );
+  }
 
   await recordDocumentStatusHistory(supabase, {
     documentId,
@@ -780,6 +807,25 @@ export async function deleteDocument(
       403,
       "FORBIDDEN",
       "Only administrators or document owners can delete documents."
+    );
+  }
+
+  const { count: revisionCount, error: revisionError } = await supabase
+    .from("document_chunk_revisions")
+    .select("id", { count: "exact", head: true })
+    .eq("document_id", documentId);
+  if (revisionError) {
+    throw new DiagnosisHttpError(
+      500,
+      "DATABASE_ERROR",
+      `Could not verify historical citations before deleting the document: ${revisionError.message}`
+    );
+  }
+  if ((revisionCount ?? 0) > 0) {
+    throw new DiagnosisHttpError(
+      409,
+      "HISTORICAL_CITATIONS_RETAINED",
+      "This document has indexed chunk revisions referenced by historical citations and cannot be hard-deleted."
     );
   }
 

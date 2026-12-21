@@ -6,7 +6,6 @@ import type { SourceMode } from "../../lib/tutorApi";
 
 interface LessonAiTutorPanelProps {
   subjectId: string;
-  grade: number;
   curriculumId: string;
   chapterId: string | null;
   lessonId: string;
@@ -19,7 +18,6 @@ interface LessonAiTutorPanelProps {
 interface ChatItem {
   role: "user" | "assistant";
   content: string;
-  evidenceStatus?: "supported" | "partially_supported" | "no_sources";
   sources?: LessonAiTutorResponse["resolvedSources"];
   guidingQuestion?: string | null;
 }
@@ -34,7 +32,6 @@ const LEARNING_MODES: Array<{ id: LessonAiLearningMode; label: string }> = [
 
 export default function LessonAiTutorPanel({
   subjectId,
-  grade,
   curriculumId,
   chapterId,
   lessonId,
@@ -50,6 +47,10 @@ export default function LessonAiTutorPanel({
   const [messages, setMessages] = useState<ChatItem[]>([]);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retryRequest, setRetryRequest] = useState<{
+    prompt: string;
+    mode: LessonAiLearningMode;
+  } | null>(null);
 
   const sendPrompt = async (promptText: string, modeOverride?: LessonAiLearningMode) => {
     const activeMode = modeOverride ?? learningMode;
@@ -60,11 +61,11 @@ export default function LessonAiTutorPanel({
     setInput("");
     setSending(true);
     setError(null);
+    setRetryRequest(null);
 
     try {
       const res = await learningApi.askLessonTutor({
         subjectId,
-        grade,
         curriculumId,
         chapterId,
         lessonId,
@@ -89,13 +90,13 @@ export default function LessonAiTutorPanel({
         {
           role: "assistant",
           content,
-          evidenceStatus: res.evidenceStatus,
           sources: res.resolvedSources ?? [],
           guidingQuestion: res.guidingQuestion ?? res.suggestedQuestion ?? null,
         },
       ]);
-    } catch (err: any) {
-      setError(err?.message || "Không thể kết nối AI Tutor cho bài học.");
+    } catch {
+      setError("AI Tutor hiện chưa thể trả lời. Vui lòng thử lại.");
+      setRetryRequest({ prompt: clean, mode: activeMode });
     } finally {
       setSending(false);
     }
@@ -128,7 +129,7 @@ export default function LessonAiTutorPanel({
           <span>AI Tutor bám sát bài học</span>
         </div>
         <p className="text-[11px] text-[#30342F] dark:text-[#D9DDD8] truncate">
-          {subjectId} Lớp {grade} · {currentSectionTitle || lessonTitle}
+          {subjectId} · {currentSectionTitle || lessonTitle}
         </p>
       </div>
 
@@ -184,7 +185,19 @@ export default function LessonAiTutorPanel({
       {error && (
         <div className="p-2.5 rounded-xl bg-[#F9E8E6] dark:bg-[#35201E] text-xs text-[#9E382E] dark:text-[#F09A91] flex items-start gap-2">
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{error}</span>
+          <div className="flex-1 space-y-2">
+            <p>{error}</p>
+            {retryRequest && (
+              <button
+                type="button"
+                disabled={sending}
+                onClick={() => void sendPrompt(retryRequest.prompt, retryRequest.mode)}
+                className="font-semibold underline underline-offset-2 disabled:opacity-50"
+              >
+                Thử lại
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -212,27 +225,19 @@ export default function LessonAiTutorPanel({
                 </div>
               )}
 
-              {msg.role === "assistant" && (
+              {msg.role === "assistant" && msg.sources && msg.sources.length > 0 && (
                 <div className="pt-1 border-t border-[#E7E5DB] dark:border-[#2B3730] text-[10px] text-[#858579] dark:text-[#9BA59B] space-y-1">
-                  {msg.sources && msg.sources.length > 0 ? (
-                    <div className="space-y-0.5">
-                      <div className="inline-flex items-center gap-1 font-semibold text-[#087D60] dark:text-[#55C7A6]">
-                        <BookCheck className="w-3 h-3" />
-                        <span>Trích nguồn học liệu đã duyệt ({msg.sources.length})</span>
-                      </div>
-                      {msg.sources.slice(0, 3).map((src, sIdx) => (
-                        <div key={sIdx} className="truncate">
-                          • {src.title}
-                        </div>
-                      ))}
+                  <div className="space-y-0.5">
+                    <div className="inline-flex items-center gap-1 font-semibold text-[#087D60] dark:text-[#55C7A6]">
+                      <BookCheck className="w-3 h-3" />
+                      <span>Trích nguồn học liệu đã duyệt ({msg.sources.length})</span>
                     </div>
-                  ) : (
-                    <span>
-                      {msg.evidenceStatus === "no_sources"
-                        ? "Chưa tìm thấy đoạn trích từ tài liệu đã phê duyệt cho câu hỏi này — phản hồi mang tính hướng dẫn sư phạm tham khảo."
-                        : "Hỗ trợ theo ngữ cảnh bài học hiện tại."}
-                    </span>
-                  )}
+                    {msg.sources.slice(0, 3).map((src, sIdx) => (
+                      <div key={sIdx} className="truncate">
+                        • {src.title}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

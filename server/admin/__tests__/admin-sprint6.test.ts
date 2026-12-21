@@ -234,25 +234,36 @@ async function testDocumentRevocationSyncsWithRag(): Promise<void> {
   };
 
   const mockSupabase: any = {
-    rpc: async () => ({
+    rpc: async (name: string) => {
+      if (name === "stop_document_ingestion_jobs_for_revoked_document") {
+        for (const job of docState.jobs) {
+          if (job.status === "pending" || job.status === "running") {
+            job.status = "stopped";
+          }
+        }
+        return { data: 1, error: null };
+      }
+
       // Simulated SQL RPC returns only chunks where embedding_status === 'completed' and permission === 'approved'
-      data:
-        docState.permission_status === "approved" && docState.ai_processing_permission
-          ? docState.chunks
-              .filter((c) => c.embedding_status === "completed")
-              .map((c) => ({
-                chunk_id: c.id,
-                document_id: c.document_id,
-                content: c.content,
-                metadata: {},
-                similarity: 0.9,
-                document_title: docState.title,
-                subject: docState.subject,
-                grade: docState.grade,
-              }))
-          : [],
-      error: null,
-    }),
+      return {
+        data:
+          docState.permission_status === "approved" && docState.ai_processing_permission
+            ? docState.chunks
+                .filter((c) => c.embedding_status === "completed")
+                .map((c) => ({
+                  chunk_id: c.id,
+                  document_id: c.document_id,
+                  content: c.content,
+                  metadata: {},
+                  similarity: 0.9,
+                  document_title: docState.title,
+                  subject: docState.subject,
+                  grade: docState.grade,
+                }))
+            : [],
+        error: null,
+      };
+    },
     from(table: string) {
       let currentFilters: Record<string, any> = {};
       const executeQuery = async () => {
@@ -385,8 +396,8 @@ async function testDocumentRevocationSyncsWithRag(): Promise<void> {
 
   assert.equal(docState.permission_status, "revoked");
   assert.equal(docState.ai_processing_permission, false);
-  assert.equal(docState.chunks[0].embedding_status, "revoked");
-  assert.equal(docState.chunks[0].embedding, null);
+  assert.equal(docState.chunks[0].embedding_status, "completed");
+  assert.ok(docState.chunks[0].embedding);
   assert.equal(docState.jobs[0].status, "stopped");
   assert.equal(docState.history.length, 1);
   assert.equal(docState.history[0].next_permission_status, "revoked");

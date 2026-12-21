@@ -3,11 +3,26 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   canonicalizeSubject,
   getSubjectPedagogyGuidance,
+  inferSubjectFromText,
   isSameCanonicalSubject,
 } from "../learning/subjectTaxonomy";
 import { performHybridRetrieval } from "./hybridRetrieval";
 
 export const STUDYHUB_AI_MODEL = "gemini-4-hydrogen";
+
+export interface StudyHubAiTutorModels {
+  primaryModel: string;
+  fallbackModel: string;
+}
+
+export function getStudyHubAiTutorModels(): StudyHubAiTutorModels {
+  return {
+    primaryModel:
+      process.env.STUDYHUB_AI_PRIMARY_MODEL?.trim() || "gemini-3.8-flash",
+    fallbackModel:
+      process.env.STUDYHUB_AI_FALLBACK_MODEL?.trim() || "gemini-3.5-flash-lite",
+  };
+}
 
 export type StudyHubAiEvidenceStatus =
   | "supported"
@@ -21,7 +36,7 @@ export type StudyHubAiAnswerType =
 
 export interface StudyHubAiContext {
   subject?: string;
-  grade?: number;
+  grade?: number | null;
   textbookSeries?: string;
   topicTitle?: string;
   curriculumId?: string | null;
@@ -31,10 +46,20 @@ export interface StudyHubAiContext {
 
 export interface ApprovedKnowledgeChunk {
   chunkId: string;
+  documentId?: string | null;
+  pageProvenance?: {
+    version: 1;
+    pages: Array<{
+      pdf_page: number;
+      printed_page: string | null;
+      raw_start: number;
+      raw_end: number;
+    }>;
+  };
   title: string;
   curriculumTitle: string;
   subject: string;
-  grade: number;
+  grade: number | null;
   textbookSeries: string;
   nodeType: string;
   content: string;
@@ -49,6 +74,8 @@ export interface StudyHubAiSourceReference {
 
 export interface ResolvedSourceCitation {
   chunkId: string;
+  documentId?: string | null;
+  pageProvenance?: ApprovedKnowledgeChunk["pageProvenance"];
   title: string;
   curriculumTitle: string;
   sourceReference: string | null;
@@ -186,11 +213,11 @@ export function buildStudyHubSystemInstruction(options: {
   const subject =
     canonicalizeSubject(options.context?.subject) ||
     options.context?.subject?.trim() ||
-    "Chương trình GDPT 2018";
+    "Chưa xác định — hãy nhận diện môn học từ câu hỏi";
   const grade =
     typeof options.context?.grade === "number" && Number.isFinite(options.context.grade)
-      ? options.context.grade
-      : 10;
+      ? String(options.context.grade)
+      : "Chưa chọn";
   const textbookSeries =
     options.context?.textbookSeries?.trim() || "GDPT 2018";
   const topicLine = options.context?.topicTitle?.trim()
@@ -225,7 +252,7 @@ Your purpose is to help students understand academic concepts, practice problem-
 Default language: Vietnamese (unless the student explicitly requests another language or English practice).
 
 ## ACTIVE CURRICULUM CONTEXT
-Initial pilot context & active student selection:
+Use the following learner selection when provided. If the subject is not specified, infer the subject from the question and state uncertainty when it is ambiguous. If grade is "Chưa chọn", do not infer a grade from the question, selected lesson, or retrieved content; adapt to the information available and ask for clarification only when grade is necessary:
 - Subject: ${subject}
 - Grade: ${grade}
 - Curriculum / Textbook Series: ${textbookSeries}
@@ -292,6 +319,8 @@ export function buildUntrustedDocumentsBlock(chunks: ApprovedKnowledgeChunk[]): 
 
   const serializedChunks = chunks.map((chunk) => ({
     chunkId: escapePromptTagBoundaries(chunk.chunkId),
+    documentId: chunk.documentId ?? null,
+    pageProvenance: chunk.pageProvenance ?? null,
     title: escapePromptTagBoundaries(chunk.title),
     curriculum: escapePromptTagBoundaries(chunk.curriculumTitle),
     subject: escapePromptTagBoundaries(chunk.subject),
@@ -325,6 +354,7 @@ interface CurriculumRow {
 interface KnowledgeNodeRow {
   id: string;
   curriculum_id: string;
+  parent_id: string | null;
   code: string;
   title: string;
   name: string | null;
@@ -393,13 +423,28 @@ export async function retrieveApprovedStudyChunks(
     return [];
   }
 
+  const resolvedSubject =
+    options.context?.subject?.trim() ||
+    inferSubjectFromText(
+      [options.queryText, options.context?.topicTitle ?? ""].filter(Boolean).join(" ")
+    );
+  if (!resolvedSubject) {
+    return [];
+  }
+  const hasSpecificCurriculumAnchor = Boolean(
+    options.context?.lessonId || options.context?.chapterId || options.context?.curriculumId
+  );
+  if (typeof options.context?.grade !== "number" && !hasSpecificCurriculumAnchor) {
+    return [];
+  }
+  const retrievalContext = { ...options.context, subject: resolvedSubject };
   const limit = Math.max(1, Math.min(options.limit ?? 6, 8));
 
   try {
     // 1. Attempt Hybrid RAG retrieval (Vector Search + FTS + RRF) from document chunks
     const hybridChunks = await performHybridRetrieval(supabaseClient, {
       queryText: options.queryText,
-      context: options.context,
+      context: retrievalContext,
       limit,
     });
 
@@ -434,7 +479,7 @@ export async function retrieveApprovedStudyChunks(
     const { data: nodesData, error: nodesError } = await supabaseClient
       .from("knowledge_nodes")
       .select(
-        "id, curriculum_id, code, title, name, node_type, summary, description, learning_objectives, key_concepts, required_skills, source_reference, verification_status"
+        "id, curriculum_id, parent_id, code, title, name, node_type, summary, description, learning_objectives, key_concepts, required_skills, source_reference, verification_status"
       )
       .in("curriculum_id", curriculumIds)
       .eq("is_active", true)
@@ -487,7 +532,7 @@ export async function retrieveApprovedStudyChunks(
       [options.queryText, options.context?.topicTitle ?? ""].join(" ")
     );
     const requestedSubject =
-      canonicalizeSubject(options.context?.subject) || options.context?.subject?.trim() || "";
+      canonicalizeSubject(retrievalContext.subject) || retrievalContext.subject?.trim() || "";
     const targetGrade = options.context?.grade;
 
     const scoredCandidates: Array<{
@@ -500,6 +545,21 @@ export async function retrieveApprovedStudyChunks(
       if (!curriculum) continue;
       if (requestedSubject && !isSameCanonicalSubject(curriculum.subject, requestedSubject)) {
         continue;
+      }
+      if (typeof targetGrade === "number" && curriculum.grade !== targetGrade) {
+        continue;
+      }
+      if (typeof targetGrade !== "number") {
+        if (options.context?.lessonId && node.id !== options.context.lessonId) continue;
+        if (!options.context?.lessonId && options.context?.chapterId && node.parent_id !== options.context.chapterId) continue;
+        if (
+          !options.context?.lessonId &&
+          !options.context?.chapterId &&
+          options.context?.curriculumId &&
+          node.curriculum_id !== options.context.curriculumId
+        ) {
+          continue;
+        }
       }
 
       const verifiedObjectives = objectivesByNode.get(node.id) ?? [];
@@ -661,6 +721,8 @@ export function validateAndSanitizeAiResponse(
       validRefs.push({ chunkId: rawChunkId, reason });
       resolvedSources.push({
         chunkId: matchedChunk.chunkId,
+        documentId: matchedChunk.documentId ?? null,
+        pageProvenance: matchedChunk.pageProvenance,
         title: matchedChunk.title,
         curriculumTitle: matchedChunk.curriculumTitle,
         sourceReference: matchedChunk.sourceReference,

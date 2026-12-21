@@ -846,6 +846,14 @@ async function runTests() {
     });
     assert.ok(prefix.includes("SOCRATIC"));
     assert.ok(prefix.includes("không tự nhận đã đọc tài liệu chưa được cung cấp"));
+    const unknownGradePrefix = buildLessonContextPromptPrefix({
+      lessonTitle: "Chuyển động thẳng biến đổi đều",
+      learningMode: "explain",
+      subjectId: "Vật lý",
+      grade: null,
+    });
+    assert.ok(unknownGradePrefix.includes("Chưa xác định lớp"));
+    assert.doesNotMatch(unknownGradePrefix, /Lớp 10/);
 
     const db = buildFixtureDb();
     await assert.rejects(

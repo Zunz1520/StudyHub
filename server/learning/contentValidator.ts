@@ -665,6 +665,9 @@ export function validateAndSanitizeSectionContent(
           "Section SUMMARY phải có ít nhất 1 ý trọng tâm cần nhớ."
         );
       }
+      const keyConcepts = content.keyConcepts !== undefined
+        ? assertSafeStringArray(content.keyConcepts, "content.keyConcepts", 20, 300)
+        : [];
       const importantFormulas = Array.isArray(content.importantFormulas)
         ? content.importantFormulas.slice(0, 20).map((f: any, idx: number) => ({
             label: assertSafeText(f?.label, `importantFormulas[${idx}].label`, { required: true, maxLength: 200 }),
@@ -677,6 +680,7 @@ export function validateAndSanitizeSectionContent(
       return {
         ...(heading ? { heading } : {}),
         keyTakeaways,
+        ...(keyConcepts.length > 0 ? { keyConcepts } : {}),
         ...(importantFormulas && importantFormulas.length > 0 ? { importantFormulas } : {}),
         ...(nextFocus ? { nextFocus } : {}),
       };

@@ -64,6 +64,28 @@ export default function LessonPlayer({
   const [toast, setToast] = useState<string | null>(null);
 
   const activeSection = sections[activeIdx] ?? null;
+  const activeSectionOrigin = activeSection?.metadata.content_origin;
+  const activeSourceTitle =
+    typeof activeSection?.metadata.source_document_title === "string"
+      ? activeSection.metadata.source_document_title
+      : null;
+  const activeSourceDocumentId =
+    typeof activeSection?.metadata.source_document_id === "string"
+      ? activeSection.metadata.source_document_id
+      : null;
+  const activeSourcePages = Array.isArray(activeSection?.metadata.source_pages)
+    ? Array.from(
+        new Set(
+          activeSection.metadata.source_pages
+            .map((source) =>
+              source && typeof source === "object" && "pdf_page" in source
+                ? Number((source as { pdf_page?: unknown }).pdf_page)
+                : NaN
+            )
+            .filter((page) => Number.isInteger(page) && page > 0)
+        )
+      ).sort((a, b) => a - b)
+    : [];
   const sessionKeyRef = useRef<string>(
     `lp-${lessonTargetId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   );
@@ -510,6 +532,27 @@ export default function LessonPlayer({
                 </div>
 
                 <LessonRenderer section={activeSection} />
+                {activeSectionOrigin === "ai_supplement" ? (
+                  <div className="rounded-xl border border-[#087D60]/25 bg-[#E4EEE9]/60 dark:bg-[#23382E]/60 px-4 py-3 text-xs text-[#244B3B] dark:text-[#D5EBE1]">
+                    Phần AI bổ sung: nội dung giải thích/mở rộng được tạo thêm, không phải nội dung trích từ PDF.
+                  </div>
+                ) : activeSectionOrigin === "textbook_derived" ? (
+                  <div className="rounded-xl border border-[#E7E5DB] dark:border-[#2B3730] bg-[#FCFCF9] dark:bg-[#1E2721] px-4 py-3 text-[11px] text-[#858579] dark:text-[#9BA59B]">
+                    <div className="inline-flex items-center gap-1.5 font-semibold text-[#244B3B] dark:text-[#D5EBE1]">
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Nội dung dựa trên tài liệu</span>
+                    </div>
+                    <p className="mt-1">
+                      {activeSourceTitle ?? "Tài liệu PDF"}
+                      {activeSourceDocumentId ? ` · Document ID: ${activeSourceDocumentId}` : ""}
+                    </p>
+                    <p className="mt-0.5">
+                      {activeSourcePages.length > 0
+                        ? `Trang PDF: ${activeSourcePages.join(", ")}`
+                        : "Không có trang nguồn kiểm chứng được."}
+                    </p>
+                  </div>
+                ) : null}
               </>
             ) : (
               <div className="rounded-2xl bg-[#FCFCF9] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] p-8 text-center space-y-3">
@@ -658,7 +701,6 @@ export default function LessonPlayer({
             {sidebarTab === "ai" && (
               <LessonAiTutorPanel
                 subjectId={detail.curriculum.subject}
-                grade={detail.curriculum.grade}
                 curriculumId={detail.curriculum.id}
                 chapterId={detail.chapter?.id ?? null}
                 lessonId={lessonTargetId}

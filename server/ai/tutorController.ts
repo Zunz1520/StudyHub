@@ -89,9 +89,14 @@ function parseTutorBody(raw: unknown) {
   }
 
   const grade =
-    typeof body.grade === "number" && Number.isInteger(body.grade) && body.grade >= 6 && body.grade <= 12
-      ? body.grade
-      : undefined;
+    body.grade === null
+      ? null
+      : typeof body.grade === "number" &&
+          Number.isInteger(body.grade) &&
+          body.grade >= 6 &&
+          body.grade <= 12
+        ? body.grade
+        : undefined;
 
   const mode =
     typeof body.mode === "string" && ["tutor", "socratic", "explain", "practice", "general"].includes(body.mode)
@@ -113,7 +118,7 @@ function parseTutorBody(raw: unknown) {
     conversationId,
     mode,
     sourceMode,
-    subject: typeof body.subject === "string" ? body.subject : undefined,
+    subject: typeof body.subject === "string" ? body.subject.trim() : undefined,
     grade,
     textbookSeries: typeof body.textbookSeries === "string" ? body.textbookSeries : undefined,
     lessonId,
@@ -126,13 +131,28 @@ function parseTutorBody(raw: unknown) {
 }
 
 export async function tutorChatController(req: AuthenticatedRequest, res: Response): Promise<void> {
+  const requestController = new AbortController();
+  const abortOnDisconnect = () => {
+    if (!res.writableEnded) {
+      requestController.abort(new Error("CLIENT_DISCONNECTED"));
+    }
+  };
+  res.once("close", abortOnDisconnect);
+
   try {
     const { authUser, supabase } = assertAuth(req);
     const input = parseTutorBody(req.body);
-    const result = await runTutorChat(supabase, authUser.id, input);
+    const result = await runTutorChat(supabase, authUser.id, input, {
+      useTutorModels: true,
+      signal: requestController.signal,
+    });
     res.status(200).json({ success: true, data: result });
   } catch (err) {
-    sendError(res, err);
+    if (!requestController.signal.aborted) {
+      sendError(res, err);
+    }
+  } finally {
+    res.off("close", abortOnDisconnect);
   }
 }
 

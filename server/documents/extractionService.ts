@@ -1,5 +1,4 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import * as pdfParserModule from "pdf-parse";
 import mammoth from "mammoth";
 import { DiagnosisHttpError } from "../diagnosis/validators";
 import {
@@ -7,8 +6,7 @@ import {
   cleanExtractedText,
   type ContentQualityReport,
 } from "./contentPipeline";
-
-const pdfParse = (pdfParserModule as any).default || pdfParserModule;
+import { extractPdfPages } from "./pdfExtraction";
 
 const PRIVATE_BUCKET = "studyhub-private-docs";
 
@@ -24,6 +22,68 @@ function isExtractionStaff(appRole: string): boolean {
     appRole === "content_reviewer" ||
     appRole === "reviewer" ||
     appRole === "content_manager"
+  );
+}
+
+export interface DocumentExtractionOptions {
+  jobId?: string;
+  background?: boolean;
+  claimToken?: string;
+}
+
+export interface DocumentExtractionPersistencePayload {
+  extracted_text: string;
+  normalized_text: string;
+  character_count: number;
+  normalized_sections: ContentQualityReport["normalizedSections"];
+  quality_report: {
+    qualityPassed: boolean;
+    isMetadataOnly: boolean;
+    issues: ContentQualityReport["issues"];
+    metrics: ContentQualityReport["metrics"];
+  };
+  extraction_method: string;
+  extraction_version: string;
+  page_count: number | null;
+  pipeline_status: string;
+  quality_passed: boolean;
+  content_hash: string;
+  rejection_reason: string | null;
+  result_metadata: {
+    extractionMethod: string;
+    pageCount: number | null;
+    characterCount: number;
+    pipelineStatus: string;
+    [key: string]: unknown;
+  };
+}
+
+export class DocumentExtractionFailure extends Error {
+  constructor(
+    message: string,
+    public readonly retryable: boolean
+  ) {
+    super(message);
+    this.name = "DocumentExtractionFailure";
+  }
+}
+
+export class DocumentProcessingPermissionRevoked extends Error {
+  constructor() {
+    super("Document processing permissions changed.");
+    this.name = "DocumentProcessingPermissionRevoked";
+  }
+}
+
+function isTransientExtractionError(error: unknown): boolean {
+  if (error instanceof DocumentExtractionFailure) return error.retryable;
+  if (!error || typeof error !== "object") return false;
+  const value = error as { code?: unknown; status?: unknown; statusCode?: unknown };
+  const status = Number(value.statusCode ?? value.status);
+  if (status === 429 || status >= 500) return true;
+  if (typeof value.code !== "string") return false;
+  return /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|080\d{2}|40001|40P01)$/.test(
+    value.code
   );
 }
 
@@ -92,7 +152,8 @@ async function upsertExtractionWithQuality(
 
 export async function processDocumentExtraction(
   supabase: SupabaseClient,
-  documentId: string
+  documentId: string,
+  options: DocumentExtractionOptions = {}
 ) {
   const { data: doc, error: docErr } = await supabase
     .from("documents")
@@ -102,6 +163,13 @@ export async function processDocumentExtraction(
     `)
     .eq("id", documentId)
     .maybeSingle();
+
+  if (options.background && docErr && isTransientExtractionError(docErr)) {
+    throw new DocumentExtractionFailure(
+      "Temporary database service failure during document extraction.",
+      true
+    );
+  }
 
   if (docErr || !doc) {
     throw new DiagnosisHttpError(404, "NOT_FOUND", "Document not found for extraction.");
@@ -132,30 +200,54 @@ export async function processDocumentExtraction(
     );
   }
 
-  const { data: jobData, error: jobErr } = await supabase
-    .from("document_ingestion_jobs")
-    .insert({
-      document_id: documentId,
-      status: "running",
-      started_at: new Date().toISOString(),
-    })
-    .select("*")
-    .single();
-
-  if (jobErr || !jobData) {
+  if (
+    options.background &&
+    (doc.permission_status !== "approved" ||
+      doc.content_mode !== "AUTHORIZED_CONTENT" ||
+      !permissions ||
+      permissions.storage_permission !== true ||
+      permissions.ai_processing_permission !== true ||
+      permissions.verification_status !== "approved")
+  ) {
     throw new DiagnosisHttpError(
-      500,
-      "DATABASE_ERROR",
-      `Failed to create ingestion job: ${jobErr?.message}`
+      403,
+      "FORBIDDEN",
+      "Document is not approved for background processing."
     );
   }
 
-  const jobId = jobData.id;
+  let jobId = options.jobId;
+  if (!jobId) {
+    const { data: jobData, error: jobErr } = await supabase.rpc(
+      "begin_document_ingestion_job",
+      { p_document_id: documentId }
+    );
 
-  await supabase
-    .from("documents")
-    .update({ processing_status: "processing" })
-    .eq("id", documentId);
+    if (jobErr || !jobData) {
+      if (jobErr?.code === "42501") {
+        throw new DiagnosisHttpError(
+          403,
+          "FORBIDDEN",
+          "Document is not available for extraction."
+        );
+      }
+      throw new DiagnosisHttpError(
+        500,
+        "DATABASE_ERROR",
+        "Failed to create ingestion job."
+      );
+    }
+
+    const createdJob = Array.isArray(jobData) ? jobData[0] : jobData;
+    if (!createdJob || typeof createdJob.id !== "string") {
+      throw new DiagnosisHttpError(
+        500,
+        "DATABASE_ERROR",
+        "Document ingestion queue returned an invalid job."
+      );
+    }
+    jobId = createdJob.id;
+  }
 
   try {
     const storagePath = doc.storage_path;
@@ -166,6 +258,12 @@ export async function processDocumentExtraction(
       .download(storagePath);
 
     if (downloadErr || !fileBlob) {
+      if (options.background && downloadErr && isTransientExtractionError(downloadErr)) {
+        throw new DocumentExtractionFailure(
+          "Temporary storage service failure during document extraction.",
+          true
+        );
+      }
       throw new Error(
         `Failed to download file from storage: ${downloadErr?.message || "Unknown error"}`
       );
@@ -176,6 +274,7 @@ export async function processDocumentExtraction(
 
     let extractedText = "";
     let pageCount: number | null = null;
+    let pdfPages: Awaited<ReturnType<typeof extractPdfPages>> | undefined;
     let extractionMethod = "auto";
 
     const mimeType = (doc.file_mime_type || "").toLowerCase();
@@ -183,9 +282,9 @@ export async function processDocumentExtraction(
 
     if (mimeType.includes("pdf") || fileName.endsWith(".pdf")) {
       extractionMethod = "pdf-parse";
-      const pdfResult = await pdfParse(buffer);
-      extractedText = pdfResult.text || "";
-      pageCount = pdfResult.numpages || null;
+      pdfPages = await extractPdfPages(buffer);
+      extractedText = pdfPages.map((page) => page.text).join("\n\n");
+      pageCount = pdfPages.length;
     } else if (mimeType.includes("wordprocessingml") || fileName.endsWith(".docx")) {
       extractionMethod = "mammoth-docx";
       const mammothResult = await mammoth.extractRawText({ buffer });
@@ -207,21 +306,45 @@ export async function processDocumentExtraction(
       subject: doc.subject,
       grade: doc.grade,
       rawText: extractedText,
+      ...(pdfPages ? { pages: pdfPages } : {}),
       rightsBasis: permissions?.rights_basis || null,
       sourceUrl: (doc as any).source_url || null,
       contentMode: (doc as any).content_mode || "AUTHORIZED_CONTENT",
     });
 
+    if (options.background) {
+      const { data: currentDoc, error: currentDocErr } = await supabase
+        .from("documents")
+        .select("permission_status, content_mode, permissions:document_permissions(storage_permission, ai_processing_permission, verification_status)")
+        .eq("id", documentId)
+        .maybeSingle();
+
+      if (currentDocErr && isTransientExtractionError(currentDocErr)) {
+        throw new DocumentExtractionFailure(
+          "Temporary database service failure during document extraction.",
+          true
+        );
+      }
+
+      const currentPermissions = Array.isArray(currentDoc?.permissions)
+        ? currentDoc.permissions[0]
+        : currentDoc?.permissions;
+      if (
+        currentDocErr ||
+        !currentDoc ||
+        currentDoc.permission_status !== "approved" ||
+        currentDoc.content_mode !== "AUTHORIZED_CONTENT" ||
+        currentPermissions?.storage_permission !== true ||
+        currentPermissions?.ai_processing_permission !== true ||
+        currentPermissions?.verification_status !== "approved"
+      ) {
+        throw new DocumentProcessingPermissionRevoked();
+      }
+    }
+
     if (!quality.normalizedText || quality.normalizedText.length === 0) {
       throw new Error("Extracted text is empty. Document may be scanned or unparseable.");
     }
-
-    await upsertExtractionWithQuality(supabase, {
-      documentId,
-      extractionMethod,
-      pageCount,
-      quality,
-    });
 
     const nextPipelineStatus = !quality.qualityPassed
       ? quality.isMetadataOnly
@@ -231,35 +354,57 @@ export async function processDocumentExtraction(
         ? "APPROVED"
         : "REVIEW_REQUIRED";
 
-    const docUpdateExtended = {
-      processing_status: "ready",
+    const persistencePayload: DocumentExtractionPersistencePayload = {
+      extracted_text: quality.normalizedText,
+      normalized_text: quality.normalizedText,
+      character_count: quality.metrics.charCount,
+      normalized_sections: quality.normalizedSections,
+      quality_report: {
+        qualityPassed: quality.qualityPassed,
+        isMetadataOnly: quality.isMetadataOnly,
+        issues: quality.issues,
+        metrics: quality.metrics,
+      },
+      extraction_method: extractionMethod,
+      extraction_version: "2.0",
+      page_count: pageCount,
       pipeline_status: nextPipelineStatus,
       quality_passed: quality.qualityPassed,
       content_hash: quality.contentHash,
       rejection_reason: quality.qualityPassed
         ? null
         : quality.issues.map((i) => i.message).join(" | "),
+      result_metadata: {
+        extractionMethod,
+        pageCount,
+        characterCount: quality.metrics.charCount,
+        pipelineStatus: nextPipelineStatus,
+      },
     };
 
-    const { error: updDocErr } = await supabase
-      .from("documents")
-      .update(docUpdateExtended)
-      .eq("id", documentId);
-
-    if (updDocErr && isMissingColumnError(updDocErr)) {
-      await supabase
-        .from("documents")
-        .update({ processing_status: "ready" })
-        .eq("id", documentId);
+    if (options.background) {
+      if (!options.jobId || !options.claimToken) {
+        throw new Error("Background extraction requires a claimed job and token.");
+      }
+    } else {
+      const { data: persisted, error: persistError } = await supabase.rpc(
+        "persist_document_extraction_result",
+        {
+          p_job_id: jobId,
+          p_claim_token: null,
+          p_extraction: persistencePayload,
+        }
+      );
+      if (persistError) {
+        if (persistError.code === "42501") {
+          throw new DocumentProcessingPermissionRevoked();
+        }
+        throw new Error("Failed to persist document extraction.");
+      }
+      if (persisted !== true) {
+        throw new DocumentProcessingPermissionRevoked();
+      }
     }
-
-    await supabase
-      .from("document_ingestion_jobs")
-      .update({
-        status: "success",
-        completed_at: new Date().toISOString(),
-      })
-      .eq("id", jobId);
 
     return {
       success: true,
@@ -269,6 +414,7 @@ export async function processDocumentExtraction(
       extractionMethod,
       characterCount: quality.metrics.charCount,
       pipelineStatus: nextPipelineStatus,
+      ...(options.background ? { persistencePayload } : {}),
       qualityReport: {
         qualityPassed: quality.qualityPassed,
         isMetadataOnly: quality.isMetadataOnly,
@@ -277,47 +423,49 @@ export async function processDocumentExtraction(
       },
     };
   } catch (error: any) {
-    const errorMsg = error.message || "Unknown extraction failure";
-
-    await supabase
-      .from("document_extractions")
-      .upsert(
-        {
-          document_id: documentId,
-          extracted_text: "",
-          extraction_method: "failed",
-          status: "failed",
-          error_message: errorMsg,
-        },
-        { onConflict: "document_id" }
-      );
-
-    const { error: failDocErr } = await supabase
-      .from("documents")
-      .update({
-        processing_status: "failed",
-        pipeline_status: "FAILED",
-        quality_passed: false,
-        rejection_reason: errorMsg,
-      })
-      .eq("id", documentId);
-
-    if (failDocErr && isMissingColumnError(failDocErr)) {
-      await supabase
-        .from("documents")
-        .update({ processing_status: "failed" })
-        .eq("id", documentId);
+    if (options.background && error instanceof DocumentProcessingPermissionRevoked) {
+      throw error;
     }
 
-    await supabase
-      .from("document_ingestion_jobs")
-      .update({
-        status: "failed",
-        error_message: errorMsg,
-        completed_at: new Date().toISOString(),
-      })
-      .eq("id", jobId);
+    const errorMsg = error.message || "Unknown extraction failure";
+    const retryable = isTransientExtractionError(error);
+    const persistedErrorMessage = options.background
+      ? retryable
+        ? "Temporary dependency failure during document extraction."
+        : "Document extraction failed."
+      : errorMsg;
 
+    if (options.background) {
+      throw new DocumentExtractionFailure(persistedErrorMessage, retryable);
+    }
+
+    const permissionRevoked = error instanceof DocumentProcessingPermissionRevoked;
+    const { error: transitionError } = await supabase.rpc(
+      "transition_document_ingestion_job",
+      {
+        p_job_id: jobId,
+        p_claim_token: null,
+        p_next_status: permissionRevoked ? "stopped" : "failed",
+        p_error_message: permissionRevoked
+          ? "Document processing permissions changed."
+          : persistedErrorMessage,
+        p_next_retry_at: null,
+      }
+    );
+    if (transitionError) {
+      throw new DiagnosisHttpError(
+        500,
+        "DATABASE_ERROR",
+        "Failed to record document extraction failure."
+      );
+    }
+    if (permissionRevoked) {
+      throw new DiagnosisHttpError(
+        403,
+        "FORBIDDEN",
+        "Document processing permissions changed."
+      );
+    }
     throw new DiagnosisHttpError(500, "EXTRACTION_ERROR", errorMsg);
   }
 }
@@ -364,12 +512,6 @@ export async function updateDocumentExtractionText(
     quality,
     editedBy: editorId,
   });
-
-  // Invalidate stale chunks whenever underlying text is edited
-  await supabase
-    .from("document_chunks")
-    .update({ embedding: null, embedding_status: "revoked" })
-    .eq("document_id", documentId);
 
   const nextPipelineStatus = !quality.qualityPassed
     ? quality.isMetadataOnly
@@ -485,7 +627,9 @@ export async function getIngestionJob(
 
   const { data: job, error } = await supabase
     .from("document_ingestion_jobs")
-    .select("*, document:documents(id, title, subject, grade, file_name)")
+    .select(
+      "id, document_id, job_type, status, error_message, attempt_count, max_attempts, next_retry_at, started_at, completed_at, created_at, updated_at, result_metadata, document:documents(id, title, subject, grade, file_name)"
+    )
     .eq("id", jobId)
     .maybeSingle();
 

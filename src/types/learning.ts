@@ -174,6 +174,7 @@ export interface InteractiveSectionContent {
 export interface SummarySectionContent {
   heading?: string;
   keyTakeaways: string[];
+  keyConcepts?: string[];
   importantFormulas?: Array<{ label: string; latex: string }>;
   nextFocus?: string;
 }

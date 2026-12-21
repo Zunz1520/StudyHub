@@ -493,6 +493,9 @@ export default function LessonRenderer({
       const takeaways = Array.isArray(data.keyTakeaways)
         ? data.keyTakeaways.filter((t) => isSafeTextContent(t))
         : [];
+      const keyConcepts = Array.isArray(data.keyConcepts)
+        ? data.keyConcepts.filter((concept) => isSafeTextContent(concept))
+        : [];
       const formulas = Array.isArray(data.importantFormulas) ? data.importantFormulas : [];
       const nextFocus = sanitizeDisplayText(data.nextFocus);
 
@@ -504,6 +507,24 @@ export default function LessonRenderer({
               {heading}
             </h3>
           </div>
+
+          {keyConcepts.length > 0 && (
+           <div className="space-y-2">
+             <div className="text-xs font-semibold uppercase tracking-wider text-[#858579]">
+               Khái niệm quan trọng
+             </div>
+             <div className="flex flex-wrap gap-2">
+               {keyConcepts.map((concept, idx) => (
+                 <span
+                   key={idx}
+                   className="px-2.5 py-1 rounded-full bg-[#E4EEE9] dark:bg-[#23382E] text-xs font-medium text-[#244B3B] dark:text-[#D5EBE1]"
+                 >
+                   {concept}
+                 </span>
+               ))}
+             </div>
+           </div>
+          )}
 
           <ul className="space-y-2.5">
             {takeaways.map((item, idx) => (

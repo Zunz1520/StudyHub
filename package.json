@@ -5,8 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs && esbuild server/workers/documentIngestionWorker.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/document-ingestion-worker.cjs",
     "start": "node dist/server.cjs",
+    "worker": "tsx server/workers/documentIngestionWorker.ts",
+    "start:worker": "node dist/document-ingestion-worker.cjs",
+    "test:ingestion": "tsx server/documents/__tests__/ingestionWorker.test.ts",
+    "test:pdf": "tsx server/documents/__tests__/pdfExtraction.test.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"

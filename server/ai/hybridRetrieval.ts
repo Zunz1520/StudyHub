@@ -3,10 +3,35 @@ import { canonicalizeSubject, isSameCanonicalSubject } from "../learning/subject
 import { generateTextEmbedding } from "./embeddingService";
 import type { ApprovedKnowledgeChunk, StudyHubAiContext } from "./studyhubAi";
 
+function normalizeGrade(value: unknown): number | null {
+  const grade = Number(value);
+  return value !== null &&
+    value !== undefined &&
+    Number.isInteger(grade) &&
+    grade >= 6 &&
+    grade <= 12
+    ? grade
+    : null;
+}
+
+function getErrorName(err: unknown): string {
+  return err instanceof Error ? err.name : "UnknownError";
+}
+
 export interface HybridRetrievalOptions {
   queryText: string;
   context?: StudyHubAiContext;
   limit?: number;
+}
+
+export interface HistoricalDocumentChunkCitation {
+  chunkId: string;
+  documentId: string;
+  revisionId: string;
+  content: string;
+  title: string;
+  sourceContentHash: string;
+  pageProvenance?: ApprovedKnowledgeChunk["pageProvenance"];
 }
 
 export interface RetrievalCandidateChunk {
@@ -16,7 +41,7 @@ export interface RetrievalCandidateChunk {
   title: string;
   curriculumTitle?: string;
   subject: string;
-  grade: number;
+  grade: number | null;
   textbookSeries?: string | null;
   curriculumId?: string | null;
   chapterId?: string | null;
@@ -26,8 +51,34 @@ export interface RetrievalCandidateChunk {
   approvalStatus?: string | null;
   nodeType?: string;
   sourceReference?: string | null;
+  pageProvenance?: ApprovedKnowledgeChunk["pageProvenance"];
   similarity?: number;
   baseRank?: number;
+}
+
+function readPageProvenance(value: unknown): ApprovedKnowledgeChunk["pageProvenance"] {
+  if (!value || typeof value !== "object") return undefined;
+  const provenance = value as { version?: unknown; pages?: unknown };
+  if (provenance.version !== 1 || !Array.isArray(provenance.pages)) return undefined;
+  const pages = provenance.pages.filter((page): page is {
+    pdf_page: number;
+    printed_page: string | null;
+    raw_start: number;
+    raw_end: number;
+  } => {
+    if (!page || typeof page !== "object") return false;
+    const ref = page as Record<string, unknown>;
+    return (
+      Number.isInteger(ref.pdf_page) &&
+      Number(ref.pdf_page) > 0 &&
+      (typeof ref.printed_page === "string" || ref.printed_page === null) &&
+      Number.isInteger(ref.raw_start) &&
+      Number(ref.raw_start) >= 0 &&
+      Number.isInteger(ref.raw_end) &&
+      Number(ref.raw_end) >= Number(ref.raw_start)
+    );
+  });
+  return { version: 1, pages };
 }
 
 export function extractPlainTextFromLessonSection(section: {
@@ -105,6 +156,9 @@ export function filterAndRankRetrievalCandidates(
   const filterChapterId = context?.chapterId || null;
   const filterLessonId = context?.lessonId || null;
   const filterTextbook = context?.textbookSeries?.trim().toLowerCase() || null;
+  if (filterGrade === null && !filterLessonId && !filterChapterId && !filterCurriculumId) {
+    return [];
+  }
 
   const kRrf = 60;
   const merged = new Map<string, { score: number; item: RetrievalCandidateChunk }>();
@@ -118,6 +172,16 @@ export function filterAndRankRetrievalCandidates(
 
     if (filterSubject && !isSameCanonicalSubject(cand.subject, filterSubject)) {
       return;
+    }
+    if (filterGrade !== null && cand.grade !== filterGrade) {
+      return;
+    }
+    if (filterGrade === null) {
+      if (filterLessonId && cand.lessonId !== filterLessonId) return;
+      if (!filterLessonId && filterChapterId && cand.chapterId !== filterChapterId) return;
+      if (!filterLessonId && !filterChapterId && filterCurriculumId && cand.curriculumId !== filterCurriculumId) {
+        return;
+      }
     }
 
     const baseScore = 1 / (kRrf + (cand.baseRank ?? idx + 1));
@@ -161,12 +225,15 @@ export function filterAndRankRetrievalCandidates(
         chunkId: item.chunkId,
         title: item.title,
         curriculumTitle:
-          item.curriculumTitle || `Tài liệu chính thống — Lớp ${item.grade} (${canonicalSubj})`,
+          item.curriculumTitle ||
+            `Tài liệu chính thống — ${item.grade === null ? "Chưa xác định lớp" : `Lớp ${item.grade}`} (${canonicalSubj})`,
         subject: canonicalSubj,
         grade: item.grade,
         textbookSeries: item.textbookSeries || "GDPT 2018",
         nodeType: item.nodeType || "document_chunk",
         content: item.content,
+        documentId: item.documentId,
+        pageProvenance: item.pageProvenance,
         sourceReference:
           item.sourceReference ??
           (item.documentId ? `Document ID: ${item.documentId}` : "StudyHub Curriculum"),
@@ -245,7 +312,7 @@ async function retrievePublishedLessonSectionChunks(
         title: `${lesson.title} — ${sec.title}`,
         curriculumTitle: curr?.title || `Bài học chính thức (${subj})`,
         subject: subj || filterSubject || "Tổng hợp",
-        grade: Number(curr?.grade ?? context?.grade ?? 10),
+        grade: normalizeGrade(curr?.grade),
         textbookSeries: curr?.textbook_series ?? "GDPT 2018",
         curriculumId: String(lesson.curriculum_id),
         chapterId: lesson.chapter_node_id ? String(lesson.chapter_node_id) : null,
@@ -260,7 +327,9 @@ async function retrievePublishedLessonSectionChunks(
     }
     return results;
   } catch (err) {
-    console.warn("[HybridRetrieval] Lesson section lookup skipped:", err);
+    console.warn("[HybridRetrieval] Lesson section lookup skipped:", {
+      errorName: getErrorName(err),
+    });
     return [];
   }
 }
@@ -286,139 +355,205 @@ export async function performHybridRetrieval(
   const filterChapterId = options.context?.chapterId || null;
   const filterLessonId = options.context?.lessonId || null;
   const filterTextbookSeries = options.context?.textbookSeries?.trim() || null;
+  if (filterGrade === null && !filterLessonId && !filterChapterId && !filterCurriculumId) {
+    return [];
+  }
 
   const candidates: RetrievalCandidateChunk[] = [];
 
   try {
     // 1. Vector Search via pgvector match_document_chunks RPC
+    let queryEmbedding: number[] | null = null;
+    const embeddingStartedAt = Date.now();
     try {
-      const queryEmbedding = await generateTextEmbedding(queryText);
-      let vecRes = await supabase.rpc("match_document_chunks", {
-        query_embedding: `[${queryEmbedding.join(",")}]`,
-        match_threshold: 0.15,
-        match_count: limit * 2,
-        filter_subject: filterSubject,
-        filter_grade: filterGrade,
-        filter_curriculum_id: filterCurriculumId,
-        filter_chapter_id: filterChapterId,
-        filter_lesson_id: filterLessonId,
-        filter_textbook_series: filterTextbookSeries,
+      queryEmbedding = await generateTextEmbedding(queryText);
+    } catch (embeddingErr) {
+      console.warn("[HybridRetrieval] Query embedding skipped or failed:", {
+        errorName: getErrorName(embeddingErr),
       });
+    } finally {
+      console.info("[AI Tutor performance]", {
+        stage: "rag_embedding",
+        durationMs: Date.now() - embeddingStartedAt,
+        queryChars: queryText.length,
+        embeddingDimensions: queryEmbedding?.length ?? 0,
+      });
+    }
 
-      // Fallback for pre-017 5-argument RPC signature
-      if (vecRes.error) {
-        vecRes = await supabase.rpc("match_document_chunks", {
+    if (queryEmbedding) {
+      const vectorStartedAt = Date.now();
+      const candidateCountBefore = candidates.length;
+      let resultCount = 0;
+      let succeeded = false;
+      try {
+        const vecRes = await supabase.rpc("match_document_chunks", {
           query_embedding: `[${queryEmbedding.join(",")}]`,
           match_threshold: 0.15,
           match_count: limit * 2,
           filter_subject: filterSubject,
           filter_grade: filterGrade,
+          filter_curriculum_id: filterCurriculumId,
+          filter_chapter_id: filterChapterId,
+          filter_lesson_id: filterLessonId,
+          filter_textbook_series: filterTextbookSeries,
         });
-      }
 
-      if (!vecRes.error && Array.isArray(vecRes.data)) {
-        vecRes.data.forEach((row: any, idx: number) => {
-          candidates.push({
-            chunkId: `chunk:${row.chunk_id}`,
-            documentId: row.document_id ? String(row.document_id) : null,
-            content: String(row.content || ""),
-            title: String(row.document_title || "Tài liệu học tập"),
-            subject: String(row.subject || ""),
-            grade: Number(row.grade ?? 10),
-            textbookSeries: row.textbook_series ?? row.metadata?.textbook_series ?? null,
-            curriculumId: row.curriculum_id ?? row.metadata?.curriculum_id ?? null,
-            chapterId: row.chapter_id ?? row.metadata?.chapter_id ?? null,
-            lessonId: row.lesson_id ?? row.metadata?.lesson_id ?? null,
-            sourceType: row.source_type ?? row.metadata?.source_type ?? null,
-            contentMode: row.metadata?.content_mode ?? "AUTHORIZED_CONTENT",
-            approvalStatus: "approved",
-            similarity: typeof row.similarity === "number" ? row.similarity : undefined,
-            baseRank: idx + 1,
+        if (!vecRes.error && Array.isArray(vecRes.data)) {
+          resultCount = vecRes.data.length;
+          vecRes.data.forEach((row: any, idx: number) => {
+            candidates.push({
+              chunkId: `chunk:${row.chunk_id}`,
+              documentId: row.document_id ? String(row.document_id) : null,
+              content: String(row.content || ""),
+              title: String(row.document_title || "Tài liệu học tập"),
+              subject: String(row.subject || ""),
+              grade: normalizeGrade(row.grade),
+              textbookSeries: row.textbook_series ?? row.metadata?.textbook_series ?? null,
+              curriculumId: row.curriculum_id ?? row.metadata?.curriculum_id ?? null,
+              chapterId: row.chapter_id ?? row.metadata?.chapter_id ?? null,
+              lessonId: row.lesson_id ?? row.metadata?.lesson_id ?? null,
+              sourceType: row.source_type ?? row.metadata?.source_type ?? null,
+              contentMode: row.metadata?.content_mode ?? "AUTHORIZED_CONTENT",
+              approvalStatus: "approved",
+              pageProvenance: readPageProvenance(row.metadata?.page_provenance),
+              similarity: typeof row.similarity === "number" ? row.similarity : undefined,
+              baseRank: idx + 1,
+            });
           });
+          succeeded = true;
+        } else if (vecRes.error) {
+          console.warn("[HybridRetrieval] Vector search returned an error:", {
+            errorName: getErrorName(vecRes.error),
+          });
+        }
+      } catch (vectorErr) {
+        console.warn("[HybridRetrieval] Vector search skipped or failed:", {
+          errorName: getErrorName(vectorErr),
+        });
+      } finally {
+        console.info("[AI Tutor performance]", {
+          stage: "rag_vector_search",
+          durationMs: Date.now() - vectorStartedAt,
+          resultCount,
+          candidateCount: candidates.length - candidateCountBefore,
+          succeeded,
         });
       }
-    } catch (vectorErr) {
-      console.warn("[HybridRetrieval] Vector search skipped or failed:", vectorErr);
     }
 
-    // 2. Keyword Full-Text Search (FTS) on document_chunks with strict gating
+    // 2. Keyword Full-Text Search (FTS) is permission- and revision-filtered in SQL.
+    const ftsStartedAt = Date.now();
+    const ftsCandidateCountBefore = candidates.length;
+    let ftsResultCount = 0;
+    let ftsSucceeded = false;
     try {
-      const { data: ftsData, error: ftsErr } = await supabase
-        .from("document_chunks")
-        .select("*")
-        .eq("embedding_status", "completed")
-        .textSearch("content", queryText)
-        .limit(limit * 2);
+      const { data: ftsData, error: ftsErr } = await supabase.rpc(
+        "search_document_chunks_fts",
+        { p_query: queryText, p_match_count: limit * 2 }
+      );
 
-      if (!ftsErr && Array.isArray(ftsData) && ftsData.length > 0) {
-        const docIds = Array.from(new Set(ftsData.map((d: any) => d.document_id)));
-        const { data: docsData } = await supabase
-          .from("documents")
-          .select("*, permissions:document_permissions(ai_processing_permission, storage_permission, verification_status)")
-          .in("id", docIds)
-          .eq("permission_status", "approved")
-          .in("processing_status", ["ready", "completed"]);
-
-        const docMap = new Map<string, any>();
-        if (Array.isArray(docsData)) {
-          for (const doc of docsData) {
-            if (doc.content_mode === "EXTERNAL_REFERENCE") continue;
-            const perm = Array.isArray((doc as any).permissions)
-              ? (doc as any).permissions[0]
-              : (doc as any).permissions;
-            if (
-              !perm ||
-              perm.ai_processing_permission !== true ||
-              perm.storage_permission !== true ||
-              (perm.verification_status && perm.verification_status !== "approved")
-            ) {
-              continue;
-            }
-            docMap.set(doc.id, doc);
-          }
-        }
-
+      if (!ftsErr && Array.isArray(ftsData)) {
+        ftsResultCount = ftsData.length;
         ftsData.forEach((item: any, idx: number) => {
-          const doc = docMap.get(item.document_id);
-          if (!doc) return;
-          if (item.content_mode === "EXTERNAL_REFERENCE") return;
-          if (filterSubject && !isSameCanonicalSubject(doc.subject, filterSubject)) return;
-          if (filterGrade !== null && Number(doc.grade) !== filterGrade) return;
-
+          if (filterSubject && !isSameCanonicalSubject(item.subject, filterSubject)) return;
+          if (filterGrade !== null && Number(item.grade) !== filterGrade) return;
+          if (filterCurriculumId && item.curriculum_id !== filterCurriculumId) return;
+          if (filterChapterId && item.chapter_id !== filterChapterId) return;
+          if (filterLessonId && item.lesson_id !== filterLessonId) return;
           candidates.push({
-            chunkId: `chunk:${item.id}`,
+            chunkId: `chunk:${item.chunk_id}`,
             documentId: String(item.document_id),
             content: String(item.content || ""),
-            title: String(doc.title || "Tài liệu học tập"),
-            subject: String(doc.subject || ""),
-            grade: Number(doc.grade ?? 10),
-            textbookSeries: item.textbook_series ?? doc.textbook_series ?? null,
-            curriculumId: item.curriculum_id ?? doc.curriculum_id ?? null,
-            chapterId: item.chapter_id ?? doc.chapter_id ?? null,
-            lessonId: item.lesson_id ?? doc.lesson_id ?? null,
-            sourceType: item.source_type ?? doc.source_type ?? null,
-            contentMode: item.content_mode ?? doc.content_mode ?? "AUTHORIZED_CONTENT",
-            approvalStatus: doc.permission_status,
+            title: String(item.document_title || "Tài liệu học tập"),
+            subject: String(item.subject || ""),
+            grade: normalizeGrade(item.grade),
+            textbookSeries: item.textbook_series ?? null,
+            curriculumId: item.curriculum_id ?? null,
+            chapterId: item.chapter_id ?? null,
+            lessonId: item.lesson_id ?? null,
+            sourceType: item.source_type ?? null,
+            contentMode: item.metadata?.content_mode ?? "AUTHORIZED_CONTENT",
+            approvalStatus: "approved",
+            pageProvenance: readPageProvenance(item.metadata?.page_provenance),
             baseRank: idx + 1,
           });
+        });
+        ftsSucceeded = true;
+      } else if (ftsErr) {
+        console.warn("[HybridRetrieval] FTS search returned an error:", {
+          errorName: getErrorName(ftsErr),
         });
       }
     } catch (ftsErr) {
-      console.warn("[HybridRetrieval] FTS keyword search skipped or failed:", ftsErr);
+      console.warn("[HybridRetrieval] FTS keyword search skipped or failed:", {
+        errorName: getErrorName(ftsErr),
+      });
+    } finally {
+      console.info("[AI Tutor performance]", {
+        stage: "rag_full_text_search",
+        durationMs: Date.now() - ftsStartedAt,
+        resultCount: ftsResultCount,
+        candidateCount: candidates.length - ftsCandidateCountBefore,
+        succeeded: ftsSucceeded,
+      });
     }
 
     // 3. Published Lesson Sections (Primary StudyHub interactive curriculum grounding)
-    const sectionCandidates = await retrievePublishedLessonSectionChunks(
-      supabase,
-      options.context,
-      filterSubject,
-      limit
-    );
+    const sectionsStartedAt = Date.now();
+    let sectionCandidates: RetrievalCandidateChunk[] = [];
+    try {
+      sectionCandidates = await retrievePublishedLessonSectionChunks(
+        supabase,
+        options.context,
+        filterSubject,
+        limit
+      );
+    } finally {
+      console.info("[AI Tutor performance]", {
+        stage: "rag_lesson_sections",
+        durationMs: Date.now() - sectionsStartedAt,
+        resultCount: sectionCandidates.length,
+      });
+    }
     candidates.push(...sectionCandidates);
 
     return filterAndRankRetrievalCandidates(candidates, options.context, limit);
   } catch (err) {
-    console.warn("[HybridRetrieval] Error during hybrid retrieval execution:", err);
+    console.warn("[HybridRetrieval] Error during hybrid retrieval execution:", {
+      errorName: getErrorName(err),
+    });
     return [];
   }
+}
+
+export async function resolveDocumentChunkCitation(
+  supabase: SupabaseClient,
+  chunkId: string,
+  documentId: string
+): Promise<HistoricalDocumentChunkCitation | null> {
+  const exactChunkId = chunkId.startsWith("chunk:") ? chunkId.slice("chunk:".length) : chunkId;
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!uuidPattern.test(exactChunkId) || !uuidPattern.test(documentId)) {
+    throw new Error("A citation must include exact valid document and chunk UUIDs.");
+  }
+
+  const { data, error } = await supabase.rpc("resolve_document_chunk_citation", {
+    p_chunk_id: exactChunkId,
+    p_document_id: documentId,
+  });
+  if (error) {
+    throw new Error(`Could not resolve historical document citation: ${error.message}`);
+  }
+
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row) return null;
+  return {
+    chunkId: `chunk:${row.chunk_id}`,
+    documentId: String(row.document_id),
+    revisionId: String(row.revision_id),
+    content: String(row.content),
+    title: String(row.document_title),
+    sourceContentHash: String(row.source_content_hash),
+    pageProvenance: readPageProvenance(row.metadata?.page_provenance),
+  };
 }

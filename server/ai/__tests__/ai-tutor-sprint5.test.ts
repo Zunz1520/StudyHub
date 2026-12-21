@@ -381,8 +381,18 @@ async function testConversationExtensionsAndPracticeVerification(): Promise<void
   // Update conversation title for owner succeeds; other user fails
   const renamed = await updateConversation(mockDb, "user-a", c1.id, {
     title: "Ôn tập gia tốc tức thời",
+    subjectId: "Hóa học",
+    grade: null,
+    textbookSeries: "Chân trời sáng tạo",
+    lessonId: "lesson-chemistry",
+    topicTitle: "Phản ứng hóa học",
   });
   assert.equal(renamed.title, "Ôn tập gia tốc tức thời");
+  assert.equal(renamed.subject_id, "Hóa học");
+  assert.equal(renamed.grade, null);
+  assert.equal(renamed.textbook_series, "Chân trời sáng tạo");
+  assert.equal(renamed.lesson_id, "lesson-chemistry");
+  assert.equal(renamed.topic_title, "Phản ứng hóa học");
 
   await assert.rejects(
     async () => updateConversation(mockDb, "user-b", c1.id, { title: "Hack" }),
@@ -451,11 +461,93 @@ function testCitationSanitizationInTutorFlow(): void {
   assert.equal(sanitized.evidenceStatus, "supported");
 }
 
+async function testLatestTutorHistoryLimitPreservesOrder(): Promise<void> {
+  const conversationId = "conversation-1";
+  const allMessages = Array.from({ length: 20 }, (_, index) => ({
+    id: `message-${String(index).padStart(2, "0")}`,
+    conversation_id: conversationId,
+    role: index % 2 === 0 ? "user" : "assistant",
+    content: `message-content-${index}`,
+    created_at: `2026-12-20T00:00:${String(index).padStart(2, "0")}.000Z`,
+  }));
+  const requestedOrders: Array<{ column: string; ascending?: boolean }> = [];
+  let requestedLimit = 0;
+  const supabase = {
+    from(table: string) {
+      if (table === "ai_conversations") {
+        const builder = {
+          select() {
+            return builder;
+          },
+          eq() {
+            return builder;
+          },
+          maybeSingle() {
+            return Promise.resolve({
+              data: { id: conversationId },
+              error: null,
+            });
+          },
+        };
+        return builder;
+      }
+
+      const builder = {
+        select() {
+          return builder;
+        },
+        eq() {
+          return builder;
+        },
+        order(column: string, options?: { ascending?: boolean }) {
+          requestedOrders.push({ column, ascending: options?.ascending });
+          return builder;
+        },
+        limit(value: number) {
+          requestedLimit = value;
+          return builder;
+        },
+        then(resolve: (result: { data: typeof allMessages; error: null }) => unknown) {
+          const descending = requestedOrders[0]?.ascending === false;
+          const sortedMessages = [...allMessages].sort((left, right) => {
+            const order = left.created_at.localeCompare(right.created_at);
+            return descending ? -order : order;
+          });
+          return Promise.resolve({
+            data: sortedMessages.slice(0, requestedLimit),
+            error: null,
+          }).then(resolve);
+        },
+      };
+      return builder;
+    },
+  } as any;
+
+  const result = await getConversationById(
+    supabase,
+    "student-1",
+    conversationId,
+    false,
+    12
+  );
+
+  assert.equal(requestedLimit, 12);
+  assert.deepEqual(requestedOrders, [
+    { column: "created_at", ascending: false },
+    { column: "id", ascending: false },
+  ]);
+  assert.deepEqual(
+    result.messages.map((message) => message.id),
+    allMessages.slice(-12).map((message) => message.id)
+  );
+}
+
 async function run(): Promise<void> {
   testImageValidation();
   await testStudentContextResolver();
   testPedagogicalModesAndSourceRules();
   await testConversationExtensionsAndPracticeVerification();
+  await testLatestTutorHistoryLimitPreservesOrder();
   testCitationSanitizationInTutorFlow();
   console.log("✅ All Sprint 5 AI Tutor & Socratic Learning Engine tests passed!");
 }

@@ -1,6 +1,15 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react";
 import {
+  ArrowLeft,
+  Atom,
   BookOpen,
+  Calculator,
+  Code2,
+  Dna,
+  Eye,
+  FileText,
+  FlaskConical,
+  Languages,
   Search,
   ExternalLink,
   Plus,
@@ -9,6 +18,8 @@ import {
   Loader2,
   AlertCircle,
   AlertTriangle,
+  RefreshCw,
+  X,
 } from "lucide-react";
 import { type Profile } from "../../../lib/supabase";
 import { apiFetch } from "../../../lib/apiClient";
@@ -51,6 +62,35 @@ const TEXTBOOK_SERIES_OPTIONS = [
   "Cánh diều",
 ];
 
+const PDF_LIBRARY_SUBJECTS = [
+  { name: "Toán học", Icon: Calculator },
+  { name: "Vật lý", Icon: Atom },
+  { name: "Hóa học", Icon: FlaskConical },
+  { name: "Sinh học", Icon: Dna },
+  { name: "Tin học", Icon: Code2 },
+  { name: "Tiếng Anh", Icon: Languages },
+] as const;
+
+interface LibraryDocument {
+  id: string;
+  title: string;
+  description?: string | null;
+  subject: string;
+  grade: number;
+  file_name: string;
+  file_size?: number | null;
+  file_mime_type?: string | null;
+  permission_status: string;
+  processing_status: string;
+  created_at?: string;
+}
+
+function formatFileSize(size?: number | null): string {
+  if (typeof size !== "number" || !Number.isFinite(size) || size <= 0) return "";
+  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export default function LearningResourcesPage({
   onOpenAuth,
 }: LearningResourcesPageProps) {
@@ -84,6 +124,16 @@ export default function LearningResourcesPage({
   );
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
+  const [librarySubject, setLibrarySubject] = useState<string>(SUBJECT_OPTIONS[0]);
+  const [libraryDocuments, setLibraryDocuments] = useState<LibraryDocument[]>([]);
+  const [libraryLoading, setLibraryLoading] = useState(true);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
+  const [libraryReloadKey, setLibraryReloadKey] = useState(0);
+  const [selectedPdf, setSelectedPdf] = useState<LibraryDocument | null>(null);
+  const [pdfUrl, setPdfUrl] = useState("");
+  const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+
   const isAuthBlocked =
     authStatus === "INITIALIZING" ||
     authStatus === "CONFIGURATION_ERROR" ||
@@ -105,7 +155,123 @@ export default function LearningResourcesPage({
     setError(null);
     setConfirmDeleteId(null);
     setAdminModalResource(undefined);
+    setSelectedPdf(null);
+    setPdfUrl("");
+    setPdfError(null);
   }, [sessionEpoch]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLibraryDocuments([]);
+    setLibraryError(null);
+
+    if (isAuthBlocked) {
+      setLibraryLoading(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (isDemoMode || !supabaseConfigured) {
+      setLibraryLoading(false);
+      setLibraryError("Thư viện PDF cần kết nối và đăng nhập bằng tài khoản Supabase.");
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setLibraryLoading(true);
+    const loadLibraryDocuments = async () => {
+      try {
+        const results = await Promise.all(
+          (["ready", "completed"] as const).map((processingStatus) => {
+            const params = new URLSearchParams({
+              grade: "10",
+              subject: librarySubject,
+              permission_status: "approved",
+              processing_status: processingStatus,
+            });
+            return apiFetch<{ documents: LibraryDocument[] }>(
+              `/api/documents?${params.toString()}`,
+              { requireAuth: true }
+            );
+          })
+        );
+
+        const documents = new Map<string, LibraryDocument>();
+        for (const result of results) {
+          for (const document of result.documents || []) {
+            if (
+              document.grade === 10 &&
+              document.permission_status === "approved" &&
+              ["ready", "completed"].includes(document.processing_status) &&
+              document.file_mime_type?.toLowerCase() === "application/pdf" &&
+              document.file_name?.toLowerCase().endsWith(".pdf")
+            ) {
+              documents.set(document.id, document);
+            }
+          }
+        }
+
+        if (!cancelled) setLibraryDocuments(Array.from(documents.values()));
+      } catch (err) {
+        if (!cancelled) {
+          setLibraryError(
+            err instanceof Error ? err.message : "Không thể tải danh sách sách giáo khoa PDF."
+          );
+        }
+      } finally {
+        if (!cancelled) setLibraryLoading(false);
+      }
+    };
+
+    void loadLibraryDocuments();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthBlocked, isDemoMode, supabaseConfigured, librarySubject, sessionEpoch, libraryReloadKey]);
+
+  const refreshPdfLink = useCallback(async (documentId: string) => {
+    setPdfLoading(true);
+    setPdfError(null);
+    try {
+      const view = await apiFetch<{ signedUrl: string; title: string; expiresIn: number }>(
+        `/api/documents/${encodeURIComponent(documentId)}/view`,
+        { requireAuth: true }
+      );
+      setPdfUrl(view.signedUrl);
+    } catch (err) {
+      setPdfError(
+        err instanceof Error ? err.message : "Không thể tạo liên kết xem PDF mới."
+      );
+    } finally {
+      setPdfLoading(false);
+    }
+  }, []);
+
+  const openPdf = useCallback(
+    async (document: LibraryDocument) => {
+      setSelectedPdf(document);
+      setPdfUrl("");
+      setPdfError(null);
+      await refreshPdfLink(document.id);
+    },
+    [refreshPdfLink]
+  );
+
+  const closePdf = useCallback(() => {
+    setSelectedPdf(null);
+    setPdfUrl("");
+    setPdfError(null);
+  }, []);
+
+  useEffect(() => {
+    if (!selectedPdf || !pdfUrl) return;
+    const refreshTimer = window.setTimeout(() => {
+      void refreshPdfLink(selectedPdf.id);
+    }, 4 * 60 * 1000);
+    return () => window.clearTimeout(refreshTimer);
+  }, [selectedPdf, pdfUrl, refreshPdfLink]);
 
   // Load real curriculum lessons for AdminResourceModal selector
   useEffect(() => {
@@ -287,16 +453,16 @@ export default function LearningResourcesPage({
         <div className="flex flex-wrap items-center justify-between gap-4 bg-[#FCFCF9] dark:bg-[#1E2721] p-6 rounded-2xl border border-[#E7E5DB] dark:border-[#2B3730]">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <EditorialBadge tone="sage">EXTERNAL_REFERENCE · 6 Môn GDPT 2018</EditorialBadge>
+              <EditorialBadge tone="sage">THƯ VIỆN HỌC LIỆU · 6 Môn GDPT 2018</EditorialBadge>
               {isUsingSampleData && (
                 <EditorialBadge tone="amber">Dữ liệu mẫu tham khảo</EditorialBadge>
               )}
             </div>
             <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#30342F] dark:text-[#F1EFE6]">
-              Thư viện Học liệu & Liên kết Tham khảo Ngoài
+              Thư viện Học liệu
             </h1>
             <p className="text-xs sm:text-sm text-[#858579] dark:text-[#9BA59B] max-w-2xl leading-relaxed">
-              Tra cứu các liên kết học liệu đã kiểm định theo 6 môn học (Toán học, Vật lý, Hóa học, Sinh học, Tin học, Tiếng Anh). Liên kết ngoài chỉ hiển thị điều hướng nguồn gốc, không sao chép nội dung bên thứ ba.
+              Đọc sách giáo khoa PDF lớp 10 và tra cứu các liên kết học liệu đã kiểm định. Liên kết ngoài giữ nguyên cách điều hướng tới nguồn gốc.
             </p>
           </div>
 
@@ -320,6 +486,119 @@ export default function LearningResourcesPage({
           />
         ) : (
           <>
+            <section className="space-y-4" aria-labelledby="pdf-library-heading">
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div>
+                  <EditorialBadge tone="sage">PDF · LỚP 10</EditorialBadge>
+                  <h2
+                    id="pdf-library-heading"
+                    className="font-serif text-xl sm:text-2xl font-semibold text-[#30342F] dark:text-[#F1EFE6] mt-2"
+                  >
+                    Thư viện sách giáo khoa
+                  </h2>
+                  <p className="text-xs text-[#858579] dark:text-[#9BA59B] mt-1">
+                    Chọn môn học để xem các tài liệu PDF đã duyệt.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                {PDF_LIBRARY_SUBJECTS.map(({ name, Icon }) => {
+                  const isSelected = librarySubject === name;
+                  return (
+                    <button
+                      key={name}
+                      type="button"
+                      aria-pressed={isSelected}
+                      onClick={() => setLibrarySubject(name)}
+                      className={`flex items-center gap-3 p-4 rounded-2xl border text-left transition-colors cursor-pointer ${
+                        isSelected
+                          ? "bg-[#E4EEE9] dark:bg-[#23382E] border-[#087D60] dark:border-[#17A17D]"
+                          : "bg-[#FCFCF9] dark:bg-[#1E2721] border-[#E7E5DB] dark:border-[#2B3730] hover:border-[#087D60]/50"
+                      }`}
+                    >
+                      <Icon className="w-5 h-5 shrink-0 text-[#087D60] dark:text-[#55C7A6]" />
+                      <span className="text-xs font-semibold text-[#30342F] dark:text-[#F1EFE6]">
+                        {name}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {libraryLoading ? (
+                <div className="py-12 flex flex-col items-center justify-center space-y-3 rounded-2xl bg-[#FCFCF9] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730]">
+                  <Loader2 className="w-7 h-7 animate-spin text-[#087D60]" />
+                  <p className="text-xs text-[#858579]">Đang tải tài liệu {librarySubject}...</p>
+                </div>
+              ) : libraryError ? (
+                <div className="p-5 rounded-2xl bg-[#F9E8E6] dark:bg-[#35201E] border border-[#E8C5C0] text-xs text-[#9E382E] flex flex-wrap items-center justify-between gap-3">
+                  <span className="inline-flex items-center gap-2">
+                    <AlertCircle className="w-5 h-5 shrink-0" />
+                    {libraryError}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLibraryReloadKey((key) => key + 1)}
+                    className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-white/70 dark:bg-black/20 hover:bg-white dark:hover:bg-black/30 font-medium cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Thử tải lại
+                  </button>
+                </div>
+              ) : libraryDocuments.length === 0 ? (
+                <div className="py-12 text-center space-y-2 bg-[#FCFCF9] dark:bg-[#1E2721] rounded-2xl border border-[#E7E5DB] dark:border-[#2B3730]">
+                  <BookOpen className="w-9 h-9 text-[#858579] mx-auto opacity-60" />
+                  <h3 className="font-serif text-base font-semibold text-[#30342F] dark:text-[#F1EFE6]">
+                    Chưa có PDF {librarySubject} lớp 10
+                  </h3>
+                  <p className="text-xs text-[#858579]">
+                    Tài liệu đã duyệt sẽ xuất hiện tại đây.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {libraryDocuments.map((document) => (
+                    <EditorialCard
+                      key={document.id}
+                      padding="md"
+                      className="flex items-center justify-between gap-4"
+                    >
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div className="p-2 rounded-xl bg-[#E4EEE9] dark:bg-[#23382E] text-[#087D60] dark:text-[#55C7A6]">
+                          <FileText className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className="font-serif text-sm font-semibold text-[#30342F] dark:text-[#F1EFE6] leading-snug">
+                            {document.title}
+                          </h3>
+                          <p className="text-[11px] text-[#858579] mt-1">
+                            {document.subject} · Lớp 10 · PDF
+                            {formatFileSize(document.file_size)
+                              ? ` · ${formatFileSize(document.file_size)}`
+                              : ""}
+                          </p>
+                          {document.description && (
+                            <p className="text-xs text-[#858579] dark:text-[#9BA59B] mt-2 line-clamp-2">
+                              {document.description}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void openPdf(document)}
+                        className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#087D60] hover:bg-[#244B3B] dark:bg-[#17A17D] text-white text-xs font-medium transition-colors cursor-pointer shrink-0"
+                      >
+                        <Eye className="w-4 h-4" />
+                        Mở tài liệu
+                      </button>
+                    </EditorialCard>
+                  ))}
+                </div>
+              )}
+            </section>
+
             {/* Filter Controls Bar */}
             <div className="bg-[#F3F1E6] dark:bg-[#18201B] p-4 sm:p-5 rounded-2xl border border-[#E7E5DB] dark:border-[#2B3730] space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -536,6 +815,99 @@ export default function LearningResourcesPage({
                 </EditorialCard>
               );
             })}
+          </div>
+        )}
+
+        {selectedPdf && (
+          <div
+            className="fixed inset-0 z-[100] flex flex-col bg-[#141A16] text-[#F1EFE6]"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Đọc tài liệu ${selectedPdf.title}`}
+          >
+            <div className="flex items-center justify-between gap-3 px-4 py-3 bg-[#1E2721] border-b border-[#2B3730]">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={closePdf}
+                  className="p-2 rounded-lg hover:bg-[#2B3730] transition-colors cursor-pointer shrink-0"
+                  aria-label="Quay lại danh sách tài liệu"
+                  title="Quay lại danh sách"
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                </button>
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold truncate">{selectedPdf.title}</h2>
+                  <p className="text-[11px] text-[#9BA59B]">PDF · {selectedPdf.subject} · Lớp 10</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void refreshPdfLink(selectedPdf.id)}
+                  disabled={pdfLoading}
+                  className="inline-flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-[#2B3730] disabled:opacity-50 transition-colors cursor-pointer"
+                  aria-label="Làm mới liên kết xem PDF"
+                  title="Làm mới liên kết xem"
+                >
+                  <RefreshCw className={`w-4 h-4 ${pdfLoading ? "animate-spin" : ""}`} />
+                  <span className="hidden sm:inline text-xs">Làm mới</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={closePdf}
+                  className="p-2 rounded-lg hover:bg-[#2B3730] transition-colors cursor-pointer"
+                  aria-label="Đóng trình đọc PDF"
+                  title="Đóng trình đọc"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {pdfError && (
+              <div className="flex items-center justify-between gap-3 px-4 py-3 bg-[#35201E] text-[#F0B6AE] text-xs">
+                <span className="inline-flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  {pdfError}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void refreshPdfLink(selectedPdf.id)}
+                  disabled={pdfLoading}
+                  className="underline underline-offset-2 cursor-pointer disabled:opacity-50"
+                >
+                  Xin URL mới
+                </button>
+              </div>
+            )}
+
+            {pdfUrl ? (
+              <iframe
+                key={pdfUrl}
+                src={pdfUrl}
+                title={`Trình đọc PDF: ${selectedPdf.title}`}
+                className="w-full flex-1 border-0 bg-white"
+                onError={() => setPdfError("Không thể tải PDF. Liên kết có thể đã hết hạn.")}
+              />
+            ) : (
+              <div className="flex-1 flex flex-col items-center justify-center gap-3">
+                {pdfLoading ? (
+                  <>
+                    <Loader2 className="w-8 h-8 animate-spin text-[#55C7A6]" />
+                    <p className="text-sm text-[#9BA59B]">Đang mở tài liệu...</p>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void refreshPdfLink(selectedPdf.id)}
+                    className="px-4 py-2 rounded-xl bg-[#17A17D] hover:bg-[#087D60] text-white text-sm cursor-pointer"
+                  >
+                    Thử mở lại PDF
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 

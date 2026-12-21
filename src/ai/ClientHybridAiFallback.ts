@@ -1,10 +1,11 @@
 import type { AiIntentType } from "../data/demoTypes";
 import { BUILT_DEMO_CATALOG } from "../data/DemoSeedService";
+import { inferSubjectFromText, isSameCanonicalSubject } from "../../server/learning/subjectTaxonomy";
 
 export interface HybridAiRequestInput {
   prompt: string;
   subject?: string;
-  grade?: number;
+  grade?: number | null;
   mode?: string;
   sourceMode?: string;
   lessonId?: string | null;
@@ -112,25 +113,42 @@ export function retrieveCuratedKnowledgeMatches(input: {
   subject?: string;
   grade?: number;
   lessonId?: string | null;
+  topicTitle?: string | null;
 }) {
-  const queryWords = input.prompt
+  if (input.grade == null && !input.lessonId) return [];
+
+  const searchText = [input.prompt, input.topicTitle ?? ""].filter(Boolean).join(" ");
+  const subject = input.subject?.trim() || inferSubjectFromText(searchText) || undefined;
+  const queryWords = searchText
     .toLowerCase()
     .split(/[^a-zA-Z0-9àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]+/i)
-    .filter((w) => w.length >= 2);
+    .filter(
+      (w) =>
+        w.length >= 2 &&
+        !["độ", "và", "là", "của", "trong", "phân", "biệt", "giải", "thích", "cho", "một", "các", "như", "nào"].includes(w)
+    );
 
-  const scoredLessons = BUILT_DEMO_CATALOG.lessons.map((lesson) => {
+  const scoredLessons = BUILT_DEMO_CATALOG.lessons.flatMap((lesson) => {
     const curr = BUILT_DEMO_CATALOG.curricula.find(
       (c) => c.id === lesson.curriculumId
     );
-    let score = 0;
-
-    if (input.lessonId && (lesson.id === input.lessonId || lesson.knowledgeNodeId === input.lessonId)) {
-      score += 50;
+    if (subject && !isSameCanonicalSubject(curr?.subject, subject)) return [];
+    if (input.grade !== undefined && curr?.grade !== input.grade) return [];
+    if (
+      input.lessonId &&
+      lesson.id !== input.lessonId &&
+      lesson.knowledgeNodeId !== input.lessonId
+    ) {
+      return [];
     }
-    if (input.subject && curr?.subject === input.subject) {
+
+    let score = 0;
+    let hasTopicMatch = false;
+
+    if (subject && isSameCanonicalSubject(curr?.subject, subject)) {
       score += 20;
     }
-    if (input.grade && curr?.grade === input.grade) {
+    if (input.grade !== undefined && curr?.grade === input.grade) {
       score += 10;
     }
 
@@ -147,13 +165,21 @@ export function retrieveCuratedKnowledgeMatches(input: {
     for (const w of queryWords) {
       if (corpus.includes(w)) {
         score += 3;
+        hasTopicMatch = true;
       }
     }
 
-    return { lesson, curr, score };
+    if (!hasTopicMatch && !input.lessonId) return [];
+    return [{ lesson, curr, score }];
   });
 
   scoredLessons.sort((a, b) => b.score - a.score);
+  if (input.lessonId) {
+    const lessonMatch = scoredLessons.find(
+      ({ lesson }) => lesson.id === input.lessonId || lesson.knowledgeNodeId === input.lessonId
+    );
+    if (lessonMatch) return [lessonMatch];
+  }
   return scoredLessons.slice(0, 3);
 }
 
@@ -180,12 +206,17 @@ export function generateLocalFallbackAiResponse(
   input: HybridAiRequestInput,
   reasonNote?: string
 ): HybridAiResponsePayload {
-  const intent = classifyAiIntent(input);
+  const inferredSubject =
+    input.subject?.trim() ||
+    inferSubjectFromText([input.prompt, input.topicTitle ?? ""].filter(Boolean).join(" "));
+  const contextualInput = { ...input, subject: inferredSubject || undefined };
+  const intent = classifyAiIntent(contextualInput);
   const matches = retrieveCuratedKnowledgeMatches({
-    prompt: input.prompt,
-    subject: input.subject,
-    grade: input.grade,
-    lessonId: input.lessonId,
+    prompt: contextualInput.prompt,
+    subject: contextualInput.subject,
+    grade: contextualInput.grade,
+    lessonId: contextualInput.lessonId,
+    topicTitle: contextualInput.topicTitle,
   });
 
   const primary = matches[0];
@@ -206,7 +237,7 @@ export function generateLocalFallbackAiResponse(
     ? BUILT_DEMO_CATALOG.questions.filter(
         (q) => q.curriculumId === primaryLesson.curriculumId
       )
-    : BUILT_DEMO_CATALOG.questions.slice(0, 3);
+    : [];
 
   const generatedQuiz: HybridAiQuizItem[] = relatedQuestions.slice(0, 3).map((q) => ({
     questionType: q.questionType,
@@ -220,7 +251,7 @@ export function generateLocalFallbackAiResponse(
   let suggestedQuestion: string | null = null;
 
   if (intent === "summarize" && input.documentText?.trim()) {
-    answer = summarizeDocumentLocally(input.documentText, input.subject);
+    answer = summarizeDocumentLocally(input.documentText, contextualInput.subject);
     suggestedQuestion = "Bạn có muốn tạo 3 câu trắc nghiệm từ tài liệu vừa tóm tắt không?";
   } else if (intent === "generate_quiz") {
     const quizLines = generatedQuiz.map(
@@ -231,14 +262,18 @@ export function generateLocalFallbackAiResponse(
           : "") +
         `> Đáp án gợi ý: **${q.correctAnswer}** — ${q.explanation}`
     );
-    answer = [
-      `### Bộ câu hỏi luyện tập nhanh (${primaryCurr?.subject ?? input.subject ?? "Tổng hợp"})`,
-      ...quizLines,
-    ].join("\n\n");
-    suggestedQuestion = "Hãy thử trả lời trước khi xem giải thích hoặc chuyển sang mục Chẩn đoán để làm bài tính điểm.";
+    answer = generatedQuiz.length > 0
+      ? [
+          `### Bộ câu hỏi luyện tập nhanh (${primaryCurr?.subject ?? contextualInput.subject ?? "Tổng hợp"})`,
+          ...quizLines,
+        ].join("\n\n")
+      : `Chưa tìm thấy bài học phù hợp${contextualInput.subject ? ` cho môn ${contextualInput.subject}` : ""}${contextualInput.grade ? ` lớp ${contextualInput.grade}` : ""} để tạo câu hỏi trong kho học liệu. Bạn có thể hỏi Gemini với chế độ trực tiếp hoặc nêu rõ chủ đề/bài học cần ôn.`;
+    suggestedQuestion = generatedQuiz.length > 0
+      ? "Hãy thử trả lời trước khi xem giải thích hoặc chuyển sang mục Chẩn đoán để làm bài tính điểm."
+      : "Bạn muốn luyện tập chủ đề hoặc bài học nào?";
   } else if (intent === "diagnose_knowledge") {
     answer = [
-      `### Phân tích hướng chẩn đoán kiến thức (${primaryCurr?.subject ?? input.subject ?? "6 môn GDPT 2018"})`,
+      `### Phân tích hướng chẩn đoán kiến thức (${primaryCurr?.subject ?? contextualInput.subject ?? "môn học được nhận diện từ câu hỏi"})`,
       primaryLesson
         ? `- Trọng tâm cần kiểm tra: **${primaryLesson.title}** (${primaryCurr?.title ?? ""}).`
         : "- Nên bắt đầu từ bài chẩn đoán nền tảng theo khối lớp hiện tại.",
@@ -283,7 +318,7 @@ export function generateLocalFallbackAiResponse(
     const theory = theorySec?.contentJson as any;
     const formula = primaryLesson.keyFormulas[0];
     answer = [
-      `### ${primaryLesson.title} (${primaryCurr?.subject ?? ""} Lớp ${primaryCurr?.grade ?? ""})`,
+      `### ${primaryLesson.title} (${primaryCurr?.subject ?? ""}${contextualInput.grade === undefined ? "" : ` Lớp ${contextualInput.grade}`})`,
       primaryLesson.summary,
       Array.isArray(theory?.paragraphs) ? theory.paragraphs.join("\n\n") : "",
       formula
@@ -298,13 +333,18 @@ export function generateLocalFallbackAiResponse(
       .join("\n\n");
     suggestedQuestion = `Bạn có muốn xem một ví dụ minh họa từng bước cho bài "${primaryLesson.title}" không?`;
   } else {
-    answer =
-      "StudyHub hiện hỗ trợ 6 môn học theo GDPT 2018 (Toán học, Vật lý, Hóa học, Sinh học, Tin học, Tiếng Anh). Hãy chọn môn học và nêu câu hỏi cụ thể để AI Tutor giải thích chi tiết.";
-    suggestedQuestion = "Bạn đang ôn tập chủ đề nào hôm nay?";
+    answer = `Chưa tìm thấy học liệu${contextualInput.subject ? ` môn ${contextualInput.subject}` : ""}${contextualInput.grade ? ` lớp ${contextualInput.grade}` : ""} phù hợp trong kho nội bộ. Hãy nêu rõ chủ đề, bài học hoặc gửi thêm ngữ cảnh để mình hỗ trợ chính xác hơn.`;
+    suggestedQuestion = "Bạn muốn hỏi về chủ đề hoặc bài học cụ thể nào?";
   }
 
   if (reasonNote) {
     answer += `\n\n_${reasonNote}_`;
+  }
+
+  if (citations.length === 0 && !/kho nội bộ|kho học liệu|thư viện/i.test(answer)) {
+    answer =
+      `Lưu ý nguồn: Kho học liệu đã xác minh của StudyHub hiện chưa có tài liệu phù hợp cho câu hỏi này.${input.documentText?.trim() ? " Tài liệu bạn cung cấp chưa được đối chiếu với học liệu nội bộ." : " Nội dung dưới đây chỉ là hướng dẫn chung, không được đối chiếu với học liệu nội bộ."}\n\n` +
+      answer;
   }
 
   return {
@@ -312,7 +352,7 @@ export function generateLocalFallbackAiResponse(
     aiEngineMode: "local_fallback",
     sourceAttribution: HYBRID_AI_FALLBACK_ATTRIBUTION,
     answer,
-    evidenceStatus: citations.length > 0 ? "supported" : "partially_supported",
+    evidenceStatus: citations.length > 0 ? "supported" : "no_sources",
     citations,
     suggestedQuestion,
     relatedTopics: matches.map((m) => m.lesson.title),

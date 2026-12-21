@@ -14,6 +14,7 @@ import {
   deleteAdminExternalLinkController,
   deleteAdminNodeController,
   editAdminDocumentExtractionController,
+  enqueueAdminDocumentIngestionController,
   embedAdminDocumentController,
   getAdminCurriculumNodesController,
   getAdminCurriculumOverviewController,
@@ -174,6 +175,11 @@ adminRouter.post(
   "/documents/:id/revoke",
   requirePermission("documents", "revoke"),
   revokeAdminDocumentController
+);
+adminRouter.post(
+  "/documents/:id/enqueue-ingestion",
+  requirePermission("documents", "update"),
+  enqueueAdminDocumentIngestionController
 );
 adminRouter.post(
   "/documents/:id/retry",

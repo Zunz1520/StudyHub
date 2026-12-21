@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { DiagnosisHttpError } from "../diagnosis/validators";
 import { listCurricula, listKnowledgeNodes } from "../diagnosis/service";
 import { getSubjectVariantsForQuery, canonicalizeSubject } from "../learning/subjectTaxonomy";
-import { processDocumentExtraction, updateDocumentExtractionText } from "../documents/extractionService";
+import { updateDocumentExtractionText } from "../documents/extractionService";
 import { processDocumentEmbeddingPipeline } from "../ai/embeddingService";
 import { verifyExternalUrl } from "../resources/urlVerifier";
 import { recordAuditLog } from "./auditService";
@@ -309,7 +310,7 @@ export async function getAdminDocumentDetail(client: SupabaseClient, documentId:
           *,
           permissions:document_permissions(*),
           uploader:profiles!documents_uploaded_by_fkey(id, full_name, email),
-          jobs:document_ingestion_jobs(*)
+            jobs:document_ingestion_jobs(id, document_id, job_type, status, error_message, attempt_count, max_attempts, next_retry_at, started_at, completed_at, created_at, updated_at, result_metadata)
         `
         )
         .eq("id", documentId)
@@ -377,20 +378,69 @@ export async function getAdminDocumentDetail(client: SupabaseClient, documentId:
 }
 
 export async function retryAdminDocumentIngestion(
-  client: SupabaseClient,
+  userClient: SupabaseClient,
+  auditClient: SupabaseClient,
   actor: AdminActor,
   documentId: string
 ) {
-  const result = await processDocumentExtraction(client, documentId);
-  await recordAuditLog(client, {
+  return enqueueAdminDocumentIngestion(userClient, auditClient, actor, documentId);
+}
+
+export async function enqueueAdminDocumentIngestion(
+  userClient: SupabaseClient,
+  auditClient: SupabaseClient,
+  actor: AdminActor,
+  documentId: string,
+  idempotencyKey?: string
+) {
+  const key = idempotencyKey?.trim() || randomUUID();
+  const { data, error } = await userClient.rpc("enqueue_document_ingestion_job", {
+    p_document_id: documentId,
+    p_idempotency_key: key,
+  });
+
+  if (error) {
+    if (error.code === "42501") {
+      throw new DiagnosisHttpError(
+        403,
+        "FORBIDDEN",
+        "Document is not approved for background processing."
+      );
+    }
+    if (error.code === "22023") {
+      throw new DiagnosisHttpError(400, "VALIDATION_ERROR", "Invalid document ingestion request.");
+    }
+    throw new DiagnosisHttpError(
+      500,
+      "DATABASE_ERROR",
+      "Could not enqueue document extraction."
+    );
+  }
+
+  const job = Array.isArray(data) ? data[0] : data;
+  if (!job || typeof job.id !== "string") {
+    throw new DiagnosisHttpError(
+      500,
+      "DATABASE_ERROR",
+      "Document ingestion queue returned an invalid job."
+    );
+  }
+
+  await recordAuditLog(auditClient, {
     actorId: actor.id,
     actorRole: actor.role,
-    action: "document.retry_ingestion",
+    action: "document.enqueue_ingestion",
     resourceType: "document",
     resourceId: documentId,
-    metadata: { jobId: result.jobId, characterCount: result.characterCount },
+    metadata: { jobId: job.id, status: job.status, jobType: job.job_type },
   });
-  return result;
+
+  return {
+    jobId: job.id as string,
+    status: job.status as string,
+    attemptCount: job.attempt_count as number,
+    maxAttempts: job.max_attempts as number,
+  };
 }
 
 export async function editAdminDocumentExtraction(

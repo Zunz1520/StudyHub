@@ -1,10 +1,16 @@
 import { Type, type Schema } from "@google/genai";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { DiagnosisHttpError } from "../diagnosis/validators";
-import { callGeminiStructuredChat, type GeminiContentMessage, type GeminiPart } from "./geminiService";
+import {
+  callGeminiStructuredChat,
+  type GeminiContentMessage,
+  type GeminiModelSelection,
+  type GeminiPart,
+} from "./geminiService";
 import {
   buildStudyHubSystemInstruction,
   buildUntrustedDocumentsBlock,
+  getStudyHubAiTutorModels,
   retrieveApprovedStudyChunks,
   validateAndSanitizeAiResponse,
   type ApprovedKnowledgeChunk,
@@ -24,7 +30,10 @@ import {
   type SourceMode,
   type TutorMode,
 } from "./conversationService";
-import { getSubjectPedagogyGuidance } from "../learning/subjectTaxonomy";
+import {
+  getSubjectPedagogyGuidance,
+  inferSubjectFromText,
+} from "../learning/subjectTaxonomy";
 
 const ALLOWED_IMAGE_MIME_TYPES = new Set([
   "image/png",
@@ -40,7 +49,7 @@ export interface TutorChatInput {
   mode?: TutorMode;
   sourceMode?: SourceMode;
   subject?: string;
-  grade?: number;
+  grade?: number | null;
   textbookSeries?: string;
   curriculumId?: string | null;
   chapterId?: string | null;
@@ -87,7 +96,7 @@ export interface TutorOrchestratorResult {
   } | null;
   studentContextSummary: {
     subject: string;
-    grade: number;
+    grade: number | null;
     topicMasteryStatus: "assessed" | "not_assessed";
     currentLessonTitle: string | null;
     knowledgeGapsCount: number;
@@ -346,7 +355,8 @@ function normalizePracticeAnswerText(value: string): string {
 export async function runTutorChat(
   supabase: SupabaseClient,
   userId: string,
-  input: TutorChatInput
+  input: TutorChatInput,
+  options?: { useTutorModels?: boolean; signal?: AbortSignal }
 ): Promise<TutorOrchestratorResult> {
   const message = typeof input.message === "string" ? input.message.trim() : "";
   const ocrText = typeof input.ocrText === "string" ? input.ocrText.trim() : "";
@@ -378,22 +388,67 @@ export async function runTutorChat(
   let conversationId = input.conversationId?.trim() || null;
   let existingConv: any = null;
   let historyMessages: Array<{ role: string; content: string }> = [];
+  const historyStartedAt = Date.now();
 
-  if (conversationId) {
-    const convResult = await getConversationById(supabase, userId, conversationId);
-    existingConv = convResult.conversation;
-    historyMessages = convResult.messages.slice(-12);
+  try {
+    if (conversationId) {
+      const convResult = await getConversationById(
+        supabase,
+        userId,
+        conversationId,
+        false,
+        12
+      );
+      existingConv = convResult.conversation;
+      historyMessages = convResult.messages;
+    }
+  } finally {
+    console.info("[AI Tutor performance]", {
+      stage: "conversation_history",
+      durationMs: Date.now() - historyStartedAt,
+      messageCount: historyMessages.length,
+      contentChars: historyMessages.reduce(
+        (total, message) => total + message.content.length,
+        0
+      ),
+    });
   }
 
   // 2. Resolve Student Context (from Knowledge Diagnosis & Curriculum)
+  const questionContext = [message, ocrText].filter(Boolean).join(" ");
+  const subjectNotSelected = input.subject !== undefined && !input.subject.trim();
+  const contextStartedAt = Date.now();
   const studentContext = await resolveStudentTutorContext(supabase, userId, {
-    subject: input.subject || existingConv?.subject_id,
-    grade: input.grade ?? existingConv?.grade,
+    subject: input.subject?.trim()
+      ? input.subject.trim()
+      : inferSubjectFromText(questionContext) ||
+        (subjectNotSelected ? undefined : existingConv?.subject_id),
+    queryText: questionContext,
+    grade: input.grade,
     textbookSeries: input.textbookSeries || existingConv?.textbook_series,
-    curriculumId: input.curriculumId ?? existingConv?.curriculum_id,
-    chapterId: input.chapterId ?? existingConv?.chapter_id,
-    lessonId: input.lessonId !== undefined ? input.lessonId : existingConv?.lesson_id,
-    topicTitle: input.topicTitle !== undefined ? input.topicTitle : existingConv?.topic_title,
+    curriculumId: input.curriculumId ?? (subjectNotSelected ? null : existingConv?.curriculum_id),
+    chapterId: input.chapterId ?? (subjectNotSelected ? null : existingConv?.chapter_id),
+    lessonId:
+      input.lessonId !== undefined
+        ? input.lessonId
+        : subjectNotSelected
+          ? null
+          : existingConv?.lesson_id,
+    topicTitle:
+      input.topicTitle !== undefined
+        ? input.topicTitle
+        : subjectNotSelected
+          ? null
+          : existingConv?.topic_title,
+  });
+  console.info("[AI Tutor performance]", {
+    stage: "context_database",
+    durationMs: Date.now() - contextStartedAt,
+    masteryCount:
+      studentContext.masteredTopics.length + studentContext.knowledgeGaps.length,
+    prerequisiteCount: studentContext.prerequisiteTopics.length,
+    recentAssessmentCount: studentContext.recentAssessments.length,
+    approvedResourceCount: studentContext.approvedResources.length,
   });
 
   const currentSocraticState: SocraticState = existingConv?.socratic_state?.currentStep
@@ -421,6 +476,18 @@ export async function runTutorChat(
       socraticState: currentSocraticState,
     });
     conversationId = created.id;
+  } else {
+    await updateConversation(supabase, userId, conversationId, {
+      mode,
+      sourceMode,
+      subjectId: studentContext.subject,
+      grade: studentContext.grade,
+      textbookSeries: studentContext.textbookSeries,
+      curriculumId: studentContext.curriculumId,
+      chapterId: studentContext.chapterId,
+      lessonId: studentContext.currentLesson?.id ?? null,
+      topicTitle: studentContext.currentLesson?.title ?? input.topicTitle ?? null,
+    });
   }
 
   // Save user message
@@ -431,22 +498,36 @@ export async function runTutorChat(
 
   // 3. Hybrid RAG Retrieval (ONLY when sourceMode !== 'general')
   let approvedChunks: ApprovedKnowledgeChunk[] = [];
-  if (sourceMode !== "general") {
-    const retrievalQuery = [message, ocrText, studentContext.currentLesson?.title ?? ""]
-      .filter(Boolean)
-      .join(" ");
-    approvedChunks = await retrieveApprovedStudyChunks(supabase, {
-      queryText: retrievalQuery,
-      context: {
-        subject: studentContext.subject,
-        grade: studentContext.grade,
-        textbookSeries: studentContext.textbookSeries,
-        curriculumId: studentContext.curriculumId,
-        chapterId: studentContext.chapterId,
-        lessonId: studentContext.currentLesson?.id ?? input.lessonId ?? null,
-        topicTitle: studentContext.currentLesson?.title || input.topicTitle || undefined,
-      },
-      limit: 6,
+  const ragStartedAt = Date.now();
+  try {
+    if (sourceMode !== "general") {
+      const retrievalQuery = [message, ocrText, studentContext.currentLesson?.title ?? ""]
+        .filter(Boolean)
+        .join(" ");
+      approvedChunks = await retrieveApprovedStudyChunks(supabase, {
+        queryText: retrievalQuery,
+        context: {
+          subject: studentContext.subject,
+          grade: studentContext.grade,
+          textbookSeries: studentContext.textbookSeries,
+          curriculumId: studentContext.curriculumId,
+          chapterId: studentContext.chapterId,
+          lessonId: studentContext.currentLesson?.id ?? input.lessonId ?? null,
+          topicTitle: studentContext.currentLesson?.title || input.topicTitle || undefined,
+        },
+        limit: 6,
+      });
+    }
+  } finally {
+    console.info("[AI Tutor performance]", {
+      stage: "rag_total",
+      durationMs: Date.now() - ragStartedAt,
+      skipped: sourceMode === "general",
+      chunkCount: approvedChunks.length,
+      contentChars: approvedChunks.reduce(
+        (total, chunk) => total + chunk.content.length,
+        0
+      ),
     });
   }
 
@@ -459,6 +540,9 @@ export async function runTutorChat(
       sourceMode,
       prompt: message,
       difficulty: input.difficulty,
+      modelSelection: options?.useTutorModels
+        ? getStudyHubAiTutorModels()
+        : undefined,
     });
   }
 
@@ -512,9 +596,14 @@ export async function runTutorChat(
     systemInstruction,
     contents,
     responseSchema: TUTOR_ORCHESTRATOR_SCHEMA,
+    signal: options?.signal,
+    ...(options?.useTutorModels
+      ? { modelSelection: getStudyHubAiTutorModels() }
+      : {}),
   });
 
   // 7. Validate & sanitize response + independent backend citation verification
+  const validationStartedAt = Date.now();
   const sanitized = validateAndSanitizeAiResponse(rawAiText, approvedChunks);
 
   let parsedExtra: any = {};
@@ -524,6 +613,13 @@ export async function runTutorChat(
   } catch {
     parsedExtra = {};
   }
+  console.info("[AI Tutor performance]", {
+    stage: "response_validation",
+    durationMs: Date.now() - validationStartedAt,
+    responseChars: rawAiText.length,
+    citationCount: sanitized.resolvedSources.length,
+    relatedTopicCount: sanitized.relatedTopics.length,
+  });
 
   // Enforce sourceMode === 'general' invariant
   const finalEvidenceStatus = sourceMode === "general" ? "no_sources" : sanitized.evidenceStatus;
@@ -577,18 +673,28 @@ export async function runTutorChat(
       : null;
 
   // 8. Persist assistant message with verified citations & metadata
-  await storeMessage(supabase, conversationId, "assistant", sanitized.answer, {
-    mode,
-    evidenceStatus: finalEvidenceStatus,
-    answerType: finalAnswerType,
-    citations: finalSources,
-    metadata: {
-      relatedTopics: sanitized.relatedTopics,
-      suggestedQuestion: sanitized.suggestedQuestion,
-      socraticStep: nextSocraticStep,
-      explanationBlocks,
-    },
-  });
+  const persistStartedAt = Date.now();
+  try {
+    await storeMessage(supabase, conversationId, "assistant", sanitized.answer, {
+      mode,
+      evidenceStatus: finalEvidenceStatus,
+      answerType: finalAnswerType,
+      citations: finalSources,
+      metadata: {
+        relatedTopics: sanitized.relatedTopics,
+        suggestedQuestion: sanitized.suggestedQuestion,
+        socraticStep: nextSocraticStep,
+        explanationBlocks,
+      },
+    });
+  } finally {
+    console.info("[AI Tutor performance]", {
+      stage: "persist_assistant_message",
+      durationMs: Date.now() - persistStartedAt,
+      answerChars: sanitized.answer.length,
+      citationCount: finalSources.length,
+    });
+  }
 
   return {
     conversationId,
@@ -632,6 +738,7 @@ export async function generateTutorHint(
 
   const studentContext = await resolveStudentTutorContext(supabase, userId, {
     subject: input.subject,
+    queryText: question,
     grade: input.grade,
     lessonId: input.lessonId,
   });
@@ -693,14 +800,17 @@ async function generatePracticeFromChat(
     sourceMode: SourceMode;
     prompt: string;
     difficulty?: "easy" | "medium" | "hard";
+    modelSelection?: GeminiModelSelection;
   }
 ): Promise<TutorOrchestratorResult> {
   const difficulty = params.difficulty || "medium";
-  const systemInstruction = `Bạn là Practice Generator của StudyHub AI (${params.studentContext.subject} Lớp ${params.studentContext.grade}, ${params.studentContext.textbookSeries}).
+  const gradeContext =
+    params.studentContext.grade === null ? "chưa xác định lớp" : `Lớp ${params.studentContext.grade}`;
+  const systemInstruction = `Bạn là Practice Generator của StudyHub AI (${params.studentContext.subject}, ${gradeContext}, ${params.studentContext.textbookSeries}).
 ${formatStudentContextForPrompt(params.studentContext)}
 
 QUY TẮC SINH BÀI LUYỆN TẬP:
-- Tạo 1 câu hỏi luyện tập rõ ràng, không mơ hồ, đúng chuẩn kiến thức GDPT 2018 môn ${params.studentContext.subject}, độ khó: ${difficulty}.
+- Tạo 1 câu hỏi luyện tập rõ ràng, không mơ hồ, đúng chuẩn kiến thức GDPT 2018 môn ${params.studentContext.subject}${params.studentContext.grade === null ? " ở mức độ phù hợp với thông tin hiện có, không giả định khối lớp" : ` lớp ${params.studentContext.grade}`}, độ khó: ${difficulty}.
 - ${getSubjectPedagogyGuidance(params.studentContext.subject)}
 - Với multiple_choice: tạo đúng 4 lựa chọn có id 'A', 'B', 'C', 'D' và correctAnswer là chữ cái id ('A'/'B'/'C'/'D').
 - Với true_false: tạo 2 lựa chọn id 'true' (Đúng) và 'false' (Sai).
@@ -716,6 +826,9 @@ QUY TẮC SINH BÀI LUYỆN TẬP:
     systemInstruction,
     contents: [{ role: "user", parts: [{ text: userPrompt }] }],
     responseSchema: PRACTICE_GENERATOR_SCHEMA,
+    ...(params.modelSelection
+      ? { modelSelection: params.modelSelection }
+      : {}),
   });
 
   let parsed: any;
@@ -787,7 +900,7 @@ QUY TẮC SINH BÀI LUYỆN TẬP:
     hint: typeof parsed.hint === "string" ? parsed.hint.trim() : null,
   };
 
-  const displayAnswer = `Mình đã tạo cho bạn một bài luyện tập mức độ **${difficulty}** (${params.studentContext.subject} ${params.studentContext.grade}). Hãy chọn hoặc nhập đáp án của bạn bên dưới nhé!`;
+  const displayAnswer = `Mình đã tạo cho bạn một bài luyện tập mức độ **${difficulty}** (${params.studentContext.subject}${params.studentContext.grade === null ? "" : ` Lớp ${params.studentContext.grade}`}). Hãy chọn hoặc nhập đáp án của bạn bên dưới nhé!`;
   const evidenceStatus = resolvedSources.length > 0 ? "supported" : "no_sources";
   const answerType = resolvedSources.length > 0 ? "source_based" : "supplementary";
 

@@ -1,11 +1,21 @@
 import { loadStoredDemoAuthSession } from "../auth/DemoAuthAdapter";
 import { APP_MODE } from "../config/appMode";
 import { supabase } from "../lib/supabase";
-import {
-  generateLocalFallbackAiResponse,
-  type HybridAiRequestInput,
-  type HybridAiResponsePayload,
+import type {
+  HybridAiRequestInput,
+  HybridAiResponsePayload,
 } from "./ClientHybridAiFallback";
+
+const HYBRID_AI_REQUEST_TIMEOUT_MS = 60_000;
+const AI_TUTOR_UNAVAILABLE_MESSAGE = "AI Tutor hiện chưa thể trả lời. Vui lòng thử lại.";
+const GEMINI_OVERLOADED_MESSAGE = "Gemini đang quá tải. Vui lòng thử lại sau.";
+
+class HybridAiRequestError extends Error {
+  constructor(message: string, cause: unknown) {
+    super(message, { cause });
+    this.name = "HybridAiRequestError";
+  }
+}
 
 async function resolveClientAuthToken(): Promise<string | null> {
   const demoSession = loadStoredDemoAuthSession();
@@ -24,32 +34,46 @@ async function resolveClientAuthToken(): Promise<string | null> {
 export async function callHybridAiEngine(
   input: HybridAiRequestInput
 ): Promise<HybridAiResponsePayload> {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(),
+    HYBRID_AI_REQUEST_TIMEOUT_MS
+  );
+
   try {
     const token = await resolveClientAuthToken();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12_000);
+    const res = await fetch("/api/ai/hybrid", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(input),
+      signal: controller.signal,
+    });
 
-    try {
-      const res = await fetch("/api/ai/hybrid", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify(input),
-        signal: controller.signal,
-      });
-
-      const body = await res.json().catch(() => null);
-      if (res.ok && body?.success && body?.data) {
-        return body.data as HybridAiResponsePayload;
-      }
-    } finally {
-      clearTimeout(timer);
+    const body = await res.json().catch(() => null);
+    if (res.status === 503 && body?.error?.code === "GEMINI_UNAVAILABLE") {
+      throw new HybridAiRequestError(GEMINI_OVERLOADED_MESSAGE, null);
     }
-  } catch {
-    // Server offline, timeout, or network failure -> transparent client local fallback
-  }
+    if (!res.ok || !body?.success || !body?.data) {
+      throw new Error(AI_TUTOR_UNAVAILABLE_MESSAGE);
+    }
 
-  return generateLocalFallbackAiResponse(input);
+    const result = body.data as HybridAiResponsePayload;
+    if (result.aiEngineMode !== "live_gemini") {
+      throw new Error(AI_TUTOR_UNAVAILABLE_MESSAGE);
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof HybridAiRequestError) throw error;
+    throw new HybridAiRequestError(
+      controller.signal.aborted
+        ? "AI Tutor đang phản hồi chậm. Vui lòng thử lại."
+        : AI_TUTOR_UNAVAILABLE_MESSAGE,
+      error
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 }

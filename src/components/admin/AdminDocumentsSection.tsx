@@ -143,9 +143,14 @@ export default function AdminDocumentsSection({
   const [fileTitle, setFileTitle] = useState("");
   const [fileSubject, setFileSubject] = useState<string>("Toán học");
   const [fileGrade, setFileGrade] = useState<number>(10);
-  const [fileSeries, setFileSeries] = useState("Kết nối tri thức với cuộc sống");
   const [fileSourceType, setFileSourceType] = useState("official_curriculum");
   const [fileRightsBasis, setFileRightsBasis] = useState("explicit_license");
+  const [fileLessonNodeId, setFileLessonNodeId] = useState("");
+  const [pdfLessonTargets, setPdfLessonTargets] = useState<{
+    curricula: Array<{ id: string; title: string; subject: string; grade: number; textbookSeries?: string }>;
+    nodes: Array<{ id: string; curriculumId: string; chapterNodeId: string | null; code: string; title: string; hasLessonRecord: boolean }>;
+  }>({ curricula: [], nodes: [] });
+  const [loadingPdfLessonTargets, setLoadingPdfLessonTargets] = useState(false);
   const [fileDesc, setFileDesc] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploadingFile, setUploadingFile] = useState(false);
@@ -274,13 +279,37 @@ export default function AdminDocumentsSection({
       onToast("Vui lòng chọn tệp PDF, DOCX, TXT hoặc MD.");
       return;
     }
+    const isPdf =
+      selectedFile.type.toLowerCase().includes("pdf") ||
+      selectedFile.name.toLowerCase().endsWith(".pdf");
+    const selectedTarget = pdfLessonTargets.nodes.find(
+      (node) => node.id === fileLessonNodeId && !node.hasLessonRecord
+    );
+    if (isPdf && !selectedTarget) {
+      onToast("Vui lòng chọn một chủ đề bài học chưa có bài tương tác.");
+      return;
+    }
+    const targetCurriculum = selectedTarget && pdfLessonTargets.curricula.find(
+      (curriculum) => curriculum.id === selectedTarget.curriculumId
+    );
+    if (selectedTarget && !targetCurriculum) {
+      onToast("Không tìm thấy chương trình học của chủ đề đã chọn.");
+      return;
+    }
     setUploadingFile(true);
     try {
       const fd = new FormData();
       fd.append("title", fileTitle.trim());
-      fd.append("subject", fileSubject);
-      fd.append("grade", String(fileGrade));
-      if (fileSeries.trim()) fd.append("textbook_series", fileSeries.trim());
+      fd.append("subject", targetCurriculum?.subject ?? fileSubject);
+      fd.append("grade", String(targetCurriculum?.grade ?? fileGrade));
+      if (selectedTarget && targetCurriculum) {
+        fd.append("curriculum_id", selectedTarget.curriculumId);
+        fd.append("lesson_id", selectedTarget.id);
+        if (selectedTarget.chapterNodeId) fd.append("chapter_id", selectedTarget.chapterNodeId);
+      }
+      if (targetCurriculum?.textbookSeries) {
+        fd.append("textbook_series", targetCurriculum.textbookSeries);
+      }
       fd.append("source_type", fileSourceType);
       fd.append("rights_basis", fileRightsBasis);
       if (fileDesc.trim()) fd.append("description", fileDesc.trim());
@@ -292,6 +321,7 @@ export default function AdminDocumentsSection({
       setFileTitle("");
       setFileDesc("");
       setSelectedFile(null);
+      setFileLessonNodeId("");
       loadDocuments();
       loadReadiness();
     } catch (err: any) {
@@ -300,6 +330,32 @@ export default function AdminDocumentsSection({
       setUploadingFile(false);
     }
   };
+
+  const openFileUploadModal = async () => {
+    setShowFileModal(true);
+    setLoadingPdfLessonTargets(true);
+    try {
+      const data = await adminApi.listAdminLessons({ status: "all" });
+      setPdfLessonTargets({
+        curricula: data.availableCurricula ?? [],
+        nodes: data.availableLessonNodes ?? [],
+      });
+    } catch (err: any) {
+      onToast(err?.message || "Không thể tải danh sách chủ đề bài học.");
+      setPdfLessonTargets({ curricula: [], nodes: [] });
+    } finally {
+      setLoadingPdfLessonTargets(false);
+    }
+  };
+
+  const matchingPdfLessonNodes = pdfLessonTargets.nodes.filter((node) => {
+    const curriculum = pdfLessonTargets.curricula.find((item) => item.id === node.curriculumId);
+    return (
+      curriculum?.subject === fileSubject &&
+      Number(curriculum.grade) === fileGrade &&
+      !node.hasLessonRecord
+    );
+  });
 
   const handleUploadText = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -416,7 +472,7 @@ export default function AdminDocumentsSection({
           </button>
           <button
             type="button"
-            onClick={() => setShowFileModal(true)}
+            onClick={openFileUploadModal}
             className="px-3 py-1.5 rounded-xl border border-[#087D60]/30 bg-[#E4EEE9] dark:bg-[#23382E] text-[#244B3B] dark:text-[#BCE2D1] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap hover:opacity-90"
           >
             <Upload className="w-3.5 h-3.5" />
@@ -992,6 +1048,45 @@ export default function AdminDocumentsSection({
               </div>
             </div>
 
+            {(() => {
+              const jobs = Array.isArray(detailDoc.document?.jobs)
+                ? [...detailDoc.document.jobs].sort(
+                    (a, b) => Date.parse(b.created_at || "") - Date.parse(a.created_at || "")
+                  )
+                : [];
+              const latestJob = jobs[0];
+              return (
+                <div className="p-3 rounded-xl bg-[#F5F3E8] dark:bg-[#141A16] border border-[#E7E5DB] dark:border-[#2B3730] text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold">Xử lý nền</span>
+                    <button
+                      type="button"
+                      onClick={() => void openDetail(detailDoc.document.id)}
+                      className="inline-flex items-center gap-1 text-[11px] text-[#087D60] hover:underline cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      Làm mới trạng thái
+                    </button>
+                  </div>
+                  {latestJob ? (
+                    <div className="mt-1 space-y-0.5 text-[11px] text-[#858579]">
+                      <p>
+                        Job {latestJob.id}: {latestJob.status} · lần thử{" "}
+                        {latestJob.attempt_count ?? 0}/{latestJob.max_attempts ?? 0}
+                      </p>
+                      {latestJob.error_message && (
+                        <p className="text-[#9E382E]">{latestJob.error_message}</p>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="mt-1 text-[11px] text-[#858579]">
+                      Chưa có ingestion job. Tài liệu cần được duyệt trước khi đưa vào hàng đợi.
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Quality Validation Report */}
             {qualityReport && (
               <div
@@ -1087,8 +1182,10 @@ export default function AdminDocumentsSection({
                       type="button"
                       onClick={async () => {
                         try {
-                          await adminApi.retryDocumentIngestion(detailDoc.document.id);
-                          onToast("Đã chạy lại trích xuất từ tệp gốc.");
+                          const result = await adminApi.retryDocumentIngestion(detailDoc.document.id);
+                          onToast(
+                            `Đã đưa tài liệu vào hàng đợi xử lý nền (job ${result.jobId}).`
+                          );
                           openDetail(detailDoc.document.id);
                         } catch (err: any) {
                           onToast(err.message);
@@ -1097,7 +1194,7 @@ export default function AdminDocumentsSection({
                       className="px-3 py-1.5 rounded-xl border border-[#E7E5DB] dark:border-[#2B3730] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Chạy lại trích xuất</span>
+                      <span>Đưa vào hàng đợi xử lý nền</span>
                     </button>
 
                     <button
@@ -1226,7 +1323,10 @@ export default function AdminDocumentsSection({
                 <label className="text-[11px] font-medium text-[#858579]">Môn học *</label>
                 <select
                   value={fileSubject}
-                  onChange={(e) => setFileSubject(e.target.value)}
+                  onChange={(e) => {
+                    setFileSubject(e.target.value);
+                    setFileLessonNodeId("");
+                  }}
                   className="w-full px-3 py-2 rounded-xl bg-[#F5F3E8] dark:bg-[#141A16] border border-[#E7E5DB] dark:border-[#2B3730] text-xs"
                 >
                   {CANONICAL_SUBJECTS.map((s) => (
@@ -1240,7 +1340,10 @@ export default function AdminDocumentsSection({
                 <label className="text-[11px] font-medium text-[#858579]">Khối lớp *</label>
                 <select
                   value={fileGrade}
-                  onChange={(e) => setFileGrade(Number(e.target.value))}
+                  onChange={(e) => {
+                    setFileGrade(Number(e.target.value));
+                    setFileLessonNodeId("");
+                  }}
                   className="w-full px-3 py-2 rounded-xl bg-[#F5F3E8] dark:bg-[#141A16] border border-[#E7E5DB] dark:border-[#2B3730] text-xs"
                 >
                   {GRADE_OPTIONS.map((g) => (
@@ -1250,6 +1353,37 @@ export default function AdminDocumentsSection({
                   ))}
                 </select>
               </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-[#858579]">
+                Chủ đề bài học nhận nội dung phân tích (bắt buộc với PDF)
+              </label>
+              <select
+                value={fileLessonNodeId}
+                onChange={(e) => setFileLessonNodeId(e.target.value)}
+                disabled={loadingPdfLessonTargets}
+                className="w-full px-3 py-2 rounded-xl bg-[#F5F3E8] dark:bg-[#141A16] border border-[#E7E5DB] dark:border-[#2B3730] text-xs disabled:opacity-60"
+              >
+                <option value="">
+                  {loadingPdfLessonTargets ? "Đang tải chủ đề..." : "Chọn một chủ đề chưa có bài tương tác"}
+                </option>
+                {matchingPdfLessonNodes.map((node) => {
+                  const curriculum = pdfLessonTargets.curricula.find(
+                    (item) => item.id === node.curriculumId
+                  );
+                  return (
+                    <option key={node.id} value={node.id}>
+                      {node.code} · {node.title} · {curriculum?.textbookSeries ?? curriculum?.title}
+                    </option>
+                  );
+                })}
+              </select>
+              {!loadingPdfLessonTargets && matchingPdfLessonNodes.length === 0 && (
+                <p className="text-[10px] text-[#9E382E]">
+                  Không có chủ đề phù hợp chưa có bài học; chọn môn/khối khác hoặc tạo chủ đề trong Quản lý bài học.
+                </p>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -1314,7 +1448,14 @@ export default function AdminDocumentsSection({
               </button>
               <button
                 type="submit"
-                disabled={uploadingFile}
+                disabled={
+                  uploadingFile ||
+                  loadingPdfLessonTargets ||
+                  (Boolean(selectedFile && (
+                    selectedFile.type.toLowerCase().includes("pdf") ||
+                    selectedFile.name.toLowerCase().endsWith(".pdf")
+                  )) && matchingPdfLessonNodes.length === 0)
+                }
                 className="px-4 py-1.5 rounded-xl bg-[#087D60] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 {uploadingFile && <Loader2 className="w-3.5 h-3.5 animate-spin" />}

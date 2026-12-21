@@ -131,6 +131,51 @@ export function canonicalizeSubject(input?: string | null): CanonicalSubjectName
   return null;
 }
 
+export function inferSubjectFromText(text?: string | null): string | null {
+  const rawText = text?.toLocaleLowerCase("vi") ?? "";
+  if (
+    /(^|[^a-zA-ZÀ-ỹ])toán([^a-zA-ZÀ-ỹ]|$)/i.test(rawText) ||
+    /(^|[^a-zA-Z0-9])toan([^a-zA-Z0-9]|$)/i.test(rawText)
+  ) {
+    return "Toán học";
+  }
+
+  const normalized = normalizeAsciiKey(text ?? "");
+  if (!normalized) return null;
+
+  const keywords: Record<CanonicalSubjectName, string[]> = {
+    "Toán học": ["phuong trinh", "bat phuong trinh", "ham so", "dao ham", "tich phan", "xac suat"],
+    "Vật lý": ["vat ly", "vat li", "chuyen dong", "van toc", "gia toc", "do dich chuyen", "quang duong", "dien ap", "dong dien"],
+    "Hóa học": ["hoa hoc", "phan ung", "nguyen tu", "nguyen to", "mol", "oxit", "axit", "baz"],
+    "Sinh học": ["sinh hoc", "te bao", "di truyen", "adn", "arn", "quang hop", "ho hap", "he sinh thai"],
+    "Tin học": ["tin hoc", "lap trinh", "python", "thuat toan", "co so du lieu", "bien trong"],
+    "Tiếng Anh": ["tieng anh", "english", "grammar", "vocabulary", "tense", "translate"],
+  };
+  const includesKeyword = (keyword: string): boolean => {
+    const phrase = normalizeAsciiKey(keyword);
+    return ` ${normalized} `.includes(` ${phrase} `);
+  };
+
+  for (const subject of CANONICAL_SUBJECTS) {
+    if (keywords[subject].some(includesKeyword)) {
+      return subject;
+    }
+  }
+  const otherSubjects: Record<string, string[]> = {
+    "Ngữ văn": ["ngu van", "van hoc", "tac gia", "tac pham", "phan tich bai tho"],
+    "Lịch sử": ["lich su", "su kien lich su", "nha tran", "nha nguyen", "chien tranh"],
+    "Địa lý": ["dia ly", "dia hinh", "khi hau", "dan so", "ban do"],
+    "Giáo dục kinh tế và pháp luật": ["phap luat", "kinh te", "quyen va nghia vu", "giao duc cong dan"],
+    "Công nghệ": ["cong nghe", "ky thuat", "thiet ke ky thuat"],
+  };
+  for (const [subject, subjectKeywords] of Object.entries(otherSubjects)) {
+    if (subjectKeywords.some(includesKeyword)) {
+      return subject;
+    }
+  }
+  return null;
+}
+
 export function isSameCanonicalSubject(a?: string | null, b?: string | null): boolean {
   const ca = canonicalizeSubject(a);
   const cb = canonicalizeSubject(b);

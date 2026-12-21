@@ -73,12 +73,17 @@ export async function chatController(req: AuthenticatedRequest, res: Response): 
       throw new DiagnosisHttpError(400, "VALIDATION_ERROR", "conversationId must be a valid UUID.");
     }
 
-    const rawSubject = typeof body.subjectId === "string" ? body.subjectId.trim() : "";
-    const subjectId = canonicalizeSubject(rawSubject) || rawSubject || "Toán học";
+    const rawSubject =
+      typeof body.subject === "string"
+        ? body.subject.trim()
+        : typeof body.subjectId === "string"
+          ? body.subjectId.trim()
+          : "";
+    const subjectId = canonicalizeSubject(rawSubject) || rawSubject;
     const grade =
       typeof body.grade === "number" && Number.isInteger(body.grade) && body.grade >= 6 && body.grade <= 12
         ? body.grade
-        : 10;
+        : null;
     const mode = typeof body.mode === "string" ? body.mode.trim() : "general";
 
     let conversation: any;
@@ -94,7 +99,7 @@ export async function chatController(req: AuthenticatedRequest, res: Response): 
       const generatedTitle = message.length > 40 ? `${message.substring(0, 38)}...` : message;
       conversation = await createConversation(supabase, authUser.id, {
         title: generatedTitle,
-        subjectId,
+        subjectId: subjectId || undefined,
         grade,
       });
       conversationId = conversation.id;

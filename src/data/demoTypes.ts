@@ -264,7 +264,7 @@ export interface DemoAiConversationRecord {
   profileId: string;
   title: string;
   subject: string;
-  grade: number;
+  grade: number | null;
   mode: string;
   sourceMode: string;
   lessonId: string | null;
